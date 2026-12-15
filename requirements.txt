@@ -1,0 +1,11 @@
+langgraph
+google-genai
+tavily-python
+streamlit
+supabase
+pydantic
+python-dotenv
+openpyxl
+python-docx
+reportlab
+pytest

@@ -1,0 +1,1 @@
+"""GHOST — Autonomous Digital Employee."""
