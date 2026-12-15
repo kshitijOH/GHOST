@@ -1,5 +1,8 @@
 langgraph
+langsmith
 google-genai
+httpx
+httpx2
 tavily-python
 streamlit
 supabase
