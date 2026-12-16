@@ -136,12 +136,14 @@ class GeminiClient:
         return self._generate(prompt, system_instruction, None, self._attempts)
 
     def generate_json(
-        self, prompt: str, system_instruction: str, schema: dict
+        self, prompt: str, system_instruction: str, schema: dict, *,
+        retry_temporary: bool = False,
     ) -> str:
-        """Make one native structured request. The caller owns the repair budget."""
+        """Retry transport/provider failures only on explicit opt-in. Never repair JSON."""
         if not schema:
             raise ValueError("A response schema is required.")
-        return self._generate(prompt, system_instruction, schema, 1)
+        attempts = self._attempts if retry_temporary is True else 1
+        return self._generate(prompt, system_instruction, schema, attempts)
 
     def _generate(
         self, prompt: str, system_instruction: str | None,

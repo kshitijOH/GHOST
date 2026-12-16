@@ -9,7 +9,10 @@ from pydantic import Field, StrictInt, model_validator
 
 from ghost.core.llm_client import GeminiClient
 from ghost.core.models import ArgumentName, Record, Text
+from ghost.core.tavily_client import TavilySearchClient
+from ghost.tools.excel import Permissions, register_excel
 from ghost.tools.registry import ToolRegistry, ToolSpec
+from ghost.tools.research import register_research
 
 Number = StrictInt | Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
@@ -83,10 +86,19 @@ def calculate(inputs: Calculation) -> dict:
     return {"value": operations[inputs.operation](inputs.left, inputs.right)}
 
 
-def build_registry(client: GeminiClient | None = None) -> ToolRegistry:
+def build_registry(
+    client: GeminiClient | None = None, *, search: TavilySearchClient | None = None,
+    documents: bool = False, excel: bool = False, authorised_formulas: Permissions = frozenset(),
+) -> ToolRegistry:
     """Inject a caller-owned client for text. Omit it for local arithmetic."""
     registry = ToolRegistry()
     registry.register(CALCULATOR, calculate)
+    if documents:
+        from ghost.tools.documents import register_documents
+
+        register_documents(registry)
+    if excel:
+        register_excel(registry, frozenset(authorised_formulas))
     if client is not None:
         def generate(inputs: TextRequest) -> dict:
             if not inputs.figures:
@@ -107,4 +119,6 @@ def build_registry(client: GeminiClient | None = None) -> ToolRegistry:
 
         spec = TEXT_SPEC.model_copy(update={"available": client.is_configured()})
         registry.register(spec, generate)
+        if search is not None:
+            register_research(registry, search, client)
     return registry

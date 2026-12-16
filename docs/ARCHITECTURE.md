@@ -34,10 +34,12 @@ The live check validated a single Gemini text task. No tool was executed.
 
 `GeminiClient.generate_json` sends `application/json` and a Pydantic-derived
 `response_json_schema` with an allowed-name enum and task limit. It makes
-one attempt with up to 4,096 output tokens. Pydantic checks the returned
+one attempt by default with up to 4,096 output tokens. Pydantic checks the returned
 JSON including local string constraints. Only invalid proposals can trigger
-one fresh generation with validation feedback. Provider failures propagate
-immediately. Logs record status, count, duration and validation category.
+one fresh generation with validation feedback. Only an explicitly opted-in initial proposal uses the
+client's transient retry loop (at most three attempts, one- and two-second
+backoff). A single-attempt scope overrides this choice. The repair itself
+gets one attempt. Permanent provider errors never trigger schema repair. Logs record status, count, duration and validation category.
 
 The planner maps positive integer IDs to UUIDs. Each dependency must refer
 to a distinct earlier task, so forward references and cycles are rejected.
@@ -295,14 +297,31 @@ whether they may run.
 
 ## State and specialised agents
 
-The executor enforces run limits. Evaluating completion criteria against
-independent evidence remains future work.
+The immutable registry in `ghost/agents/employees.py` validates four unique
+profiles with role instructions, permitted tool names and quality criteria.
+The workflow selects a profile during objective validation. Explicit IDs
+override routing. In automatic mode, local patterns identify research,
+analytical and document requests. Zero or multiple matching categories
+select the Executive Assistant. No provider call or delegation is involved.
 
-The standalone planner proposes steps and completion criteria. A researcher
-will collect sources and a document specialist will turn checked material
-into artifacts. A separate verifier will evaluate evidence against the
-original criteria. Validate structured model outputs before routing.
-Treat sources and tool responses as data that cannot change policy.
+The caller still controls the configured tool registry. The planner receives
+only available tools permitted by the selected employee. Role instructions
+and quality criteria persist through the existing bounded proposal repair.
+Criteria guide planning. The existing verifier determines which results
+have sufficient evidence. There is no autonomous replanning loop.
+
+AgentState binds pending tasks to the chosen employee and rejects conflicting
+IDs and disallowed capabilities on plan attachment or replacement. The
+executor passes the same ID to registry dispatch on each invocation,
+including retries and approval continuation. Checkpoints, logs and streamed
+events retain the ID. No profile changes approval requirements, dependency
+checks, recovery limits or request budgets.
+
+Omitting the employee option preserves legacy execution. Automatic routing
+is a convenience for trusted callers, not user authentication. Applications
+requiring a particular permission boundary must pin a trusted profile and
+restrict the registered tools. Newly registered tool names do not enter
+existing employee permissions automatically.
 
 ## Registry and human approval
 
@@ -437,3 +456,138 @@ budgets before provider calls. Keep private integrations inaccessible to
 anonymous visitors. GitHub Actions will run Pytest and later scheduled jobs
 using managed secrets. Verify Python 3.12 compatibility and free-tier limits
 before release. Deployment requires explicit user approval.
+
+## Standalone Tavily client
+
+`ghost/core/tavily_client.py` reads the optional masked key at search time.
+The client accepts 1–400 trimmed characters and 1–5 results (default 5).
+The official SDK uses basic depth with automatic parameters, generated
+answers, raw content and images disabled. A Requests session disables
+redirects, charges the request budget at send time and checks for missing
+results before the SDK supplies defaults. The 15-second timeout applies
+to connection and read inactivity, not total elapsed time.
+
+Each client defaults to ten attempts across searches. Pass an explicit
+`outbound_budget=RequestBudget(n)` to share a cap. An active request scope
+also applies. Each search defaults to two total attempts (configurable
+from one to three). Only timeouts, connection failures and selected
+temporary HTTP errors receive exponential backoff. Authentication, access,
+quota and rate errors terminate immediately. Budget exhaustion raises
+`LimitReached`. Invalid inputs raise Pydantic validation errors. Provider
+failures use local `SearchError.code` values, including `empty` for zero
+hits and `malformed` for missing or invalid results.
+
+Pydantic validates the entire result list before returning it. HTTP(S)
+URLs retain their original spelling. No link is fetched or trusted, and
+snippets are never interpreted as instructions. The standalone client is also used by the opt-in research tool below.
+
+## Cited research through the existing graph
+
+The caller injects Tavily alongside Gemini. Both must be configured for the
+planner to see the read-only `web_research` capability. Each task accepts
+one public query. The executor allows this composite provider two requests
+per dispatch within the workflow budget. Other tools retain their single
+request default. Tavily defers retries to the executor inside a scope.
+Gemini uses one structured generation. Terminal provider errors stop
+recovery. A transient retry may repeat the search within the remaining
+provider and workflow limits.
+
+The handler removes duplicate host/path pairs and duplicate snippets,
+filters obvious instructions and link-bearing lines, and checks query
+term overlap. Gemini sees untrusted excerpts and IDs, with no tool access.
+It selects answer spans and quotations. Source URLs come only from the
+search client. The report validator checks citation membership, exact
+spans, relevance and agreement. Two distinct hosts with matching positive
+answers are required. Disagreement or insufficient evidence leaves the
+task inconclusive and prevents dependent execution. Revalidation also
+binds the report to the task query. Only dedicated Excel, Word and PDF research inputs may receive a verified whole report. State records references and checks. The full report stays
+in the in-memory execution summary.
+
+These are heuristic snippet checks. Matching sites may copy each other.
+The selector may miss dissenting evidence. Synonyms, indirect negation,
+short queries and complex claims can defeat lexical checks. Scores describe
+search relevance only. No full pages are fetched or independently audited.
+Treat even validated quotes, titles and links as untrusted when displaying.
+
+## Local Excel writer
+
+The registry opts into `excel` with `excel=True`. The normal planner,
+dependency checks, executor and result verifier handle the task. The registry
+supplies the task UUID separately from model arguments. `ExcelRequest` accepts
+a safe filename ending in .xlsx, a list of sheets and an optional summary
+sheet. Each table has a name, headers and rectangular rows. Planner literals
+encode tables as JSON strings within the existing 4,000-character argument
+limit. Direct trusted callers can pass structured tables.
+
+Only a calculator's `value` can populate the Calculation dependency. Only
+a corroborated `web_research` result referenced as `report` can populate
+the research dependency. Its cited title, original HTTP(S) link, answer and
+quotation become a Sources table. Other text is never made clickable.
+Treat all external links as untrusted. No link is opened during verification.
+
+Cells containing strings are explicitly stored as strings. Trusted code can
+supply `authorised_formulas`, a frozen set of exact (sheet, cell, expression)
+tuples. Structured SUM, AVERAGE, MIN and MAX expressions can only target
+preceding numeric rows in one column on the same sheet. Formula expressions
+are compared on reopen. No calculation engine runs.
+
+Limits include eight ordinary sheets, ten total, 2,000 data rows per sheet,
+40 columns, 20,000 data cells, one million serialised table characters and
+5 MB of XLSX bytes. A private task directory and exclusive file creation
+under outputs prevent replacement. Directory descriptors reject symlinks.
+Reopening checks sheet order, dimensions, headers, all values, formulas and
+hyperlinks. Floating-point values allow a relative rounding tolerance of
+1e-15. Verified metadata flows into AgentState and final artifact IDs.
+Local storage has no durable hosting or authenticated download interface.
+
+## Word and PDF reports
+
+With `documents=True`, the registry exposes `word` (.docx) and `pdf` (.pdf).
+Each task takes a filename and content object, encoded as a JSON string
+within the existing planner's 4,000-character argument limit. For example,
+
+```json
+{"title":"Test report","sections":[{"heading":"Inputs","tables":[{"headers":["Example","Value"],"rows":[["A",12500],["B",18750]]}]}]}
+```
+
+Optional subtitle, executive_summary, conclusions and recommendations
+surround sections containing paragraphs, bullets, numbered items, tables
+and explicit page breaks. Limits include 30 sections, 6 columns, 500 rows
+per table, 1,000 total rows, 100,000 serialised content characters and
+5 MB per artifact. PDF output is limited to 100 pages. Unsupported glyphs
+can fail PDF text verification with the standard fonts.
+
+The optional `value` and `research` arguments accept verified direct
+calculator and research dependencies respectively. Cited answers, exact
+quotes, source IDs, clickable titles, assessment and limitations come
+from the research report. Inconclusive research blocks dependent exports.
+The renderer escapes text and builds links only from validated source URLs.
+No source is fetched. Treat links as untrusted when opening a report.
+
+The shared writer creates private task directories and exclusive files
+under outputs, rejects symlinks and removes files that fail readback.
+python-docx checks paragraphs, headings, styles, page breaks, tables,
+headers, footers and link targets. pypdf checks readability, page numbering,
+ordered whitespace-normalised text and URI annotations. Word pagination
+depends on the viewing application. The checks establish structural and
+content fidelity, without assessing visual layout or factual accuracy.
+Metadata travels in AgentState and the final result references artifact IDs.
+
+## Integrated acceptance boundary
+
+The Step 6 live run reached research verification. A successful invocation
+with an inconclusive evidence assessment produces a blocked task. Under
+the default stop policy the independent calculator also stops, and exports
+cannot consume unverified inputs. This run demonstrated that boundary.
+It did not verify successful live export. Only the in-memory summary carries
+the detailed research assessment. The acceptance script now prints the
+category and counts before checking for completion.
+
+
+Step 6E retained those checks. The acceptance script permits two initial
+planning attempts to leave capacity for extraction and explicit selection.
+It checks the generated plan against both remaining outbound budgets before
+dispatch, disables schema repair and executor retries, and verifies that
+all exports reference the same report and sum. Both workflows share
+transport counters capped at four Gemini and two Tavily requests. See
+[Step 6E](PHASE4.md#step-6e--integrated-acceptance-passed) for measured usage.

@@ -3,7 +3,8 @@ langsmith
 google-genai
 httpx
 httpx2
-tavily-python
+tavily-python==0.8.5
+requests
 streamlit
 supabase
 pydantic
@@ -11,4 +12,5 @@ python-dotenv
 openpyxl
 python-docx
 reportlab
+pypdf==7.4.0
 pytest

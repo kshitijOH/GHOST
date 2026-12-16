@@ -3,14 +3,19 @@
 from typing import Self, TypedDict
 from uuid import UUID, uuid4
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
+
+from ghost.agents.employees import bind_plan, select_employee
 
 from ghost.core.models import (
     ApprovalDecision,
     ApprovalRequest,
     ApprovalStatus,
     Artifact,
+    DocumentArtifact,
+    ExcelArtifact,
     Count,
+    EmployeeId,
     ExecutionError,
     ExecutionEvent,
     ExecutionPlan,
@@ -37,6 +42,7 @@ class AgentState(Record):
     """One execution snapshot. Validate replacements before passing them on."""
 
     execution_id: UUID = Field(default_factory=uuid4)
+    employee_id: EmployeeId | None = None
     objective: UserObjective
     plan: ExecutionPlan | None = None
     current_task_id: UUID | None = None
@@ -48,7 +54,7 @@ class AgentState(Record):
         default_factory=lambda: RetryCounters(planning=0, execution=0, verification=0)
     )
     logs: list[LogEntry] = Field(default_factory=list)
-    artifacts: list[Artifact] = Field(default_factory=list)
+    artifacts: list[ExcelArtifact | DocumentArtifact | Artifact] = Field(default_factory=list)
     execution_events: list[ExecutionEvent] = Field(default_factory=list)
     recovery_counts: dict[UUID, Count] = Field(default_factory=dict)
     verifications: list[VerificationResult] = Field(default_factory=list)
@@ -60,8 +66,16 @@ class AgentState(Record):
     created_at: Timestamp = Field(default_factory=utc_now)
     updated_at: Timestamp = Field(default_factory=utc_now)
 
+    @field_validator("plan")
+    @classmethod
+    def check_employee(cls, plan: ExecutionPlan | None, info: ValidationInfo):
+        return bind_plan(plan, info.data.get("employee_id")) if plan else None
+
     @model_validator(mode="after")
     def check_links(self) -> Self:
+        if any(item.employee_id != self.employee_id
+               for item in (*self.logs, *self.execution_events)):
+            raise ValueError("Execution employee mismatch.")
         if self.updated_at < self.created_at:
             raise ValueError("Update precedes creation.")
         tasks = {t.id: t.status for t in self.plan.tasks} if self.plan else {}
@@ -152,7 +166,7 @@ class AgentState(Record):
 
     def updated(self, **changes: object) -> Self:
         """Apply related changes together, preserving the original execution."""
-        if {"execution_id", "objective", "created_at", "updated_at"} & changes.keys():
+        if {"execution_id", "employee_id", "objective", "created_at", "updated_at"} & changes.keys():
             raise ValueError("Cannot override identity or timestamps.")
         values = dict(self)
         return type(self).model_validate({**values, **changes, "updated_at": utc_now()})
@@ -162,9 +176,14 @@ class AgentState(Record):
         return AgentState.model_validate(self).model_dump_json()
 
 
-def initialize_state(objective: str | UserObjective) -> AgentState:
+def initialize_state(
+    objective: str | UserObjective, *, employee_id: str | None = None,
+) -> AgentState:
     """Create a pending execution without credentials, tools or network access."""
     if isinstance(objective, str):
         objective = UserObjective(text=objective)
+    objective = UserObjective.model_validate(objective)
+    selected = select_employee(objective.text, employee_id) if employee_id is not None else None
     now = utc_now()
-    return AgentState(objective=objective, created_at=now, updated_at=now)
+    return AgentState(objective=objective, employee_id=selected.id if selected else None,
+                      created_at=now, updated_at=now)

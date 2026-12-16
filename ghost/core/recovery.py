@@ -31,7 +31,7 @@ class RecoveryPolicy(Record):
                 return Category.TEMPORARY
             case "invalid_input" | "invalid_reference":
                 return Category.INVALID_ARGUMENTS
-            case ("invalid_output" | "empty_output" | "missing_field"
+            case ("invalid_extraction" | "invalid_evidence" | "invalid_output" | "empty_output" | "missing_field"
                   | "incomplete" | "wrong_value"):
                 return Category.OUTPUT
             case "unavailable" | "unknown_tool":

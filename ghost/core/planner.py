@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import Field, StrictBool, StrictInt, ValidationError
 
+from ghost.agents.employees import bind_plan, employee
 from ghost.core.llm_client import GeminiClient
 from ghost.core.models import (
     ArgumentName, ExecutionPlan, OutputRef, Record, Scalar, Task, TaskStatus,
@@ -115,6 +116,7 @@ def _validate(raw: str, allowed: dict[str, Capability], limit: int) -> Execution
     if proposal.status != "ready" or not 1 <= len(steps) <= limit:
         raise ValueError("Invalid status or task count.")
     ids = {}
+    searches = {}
     tasks = []
     for step in steps:
         if step.id in ids or step.capability not in allowed:
@@ -131,13 +133,27 @@ def _validate(raw: str, allowed: dict[str, Capability], limit: int) -> Execution
                     raise ValueError("Reference must name a direct dependency.")
                 value = OutputRef(task_id=ids[value.task_id], field=value.field)
             arguments[arg.name] = value
-        ids[step.id] = uuid4()
+        if len(set(step.dependencies)) != len(step.dependencies):
+            raise ValueError("Repeated dependency.")
+        # Alias only identical independent read requests with the same contract.
+        # Reviewed actions and distinct evidence requirements must stay separate.
+        if (step.capability == "web_research" and not step.dependencies
+                and not step.requires_approval and not allowed[step.capability].consequential
+                and set(arguments) == {"query"} and isinstance(arguments["query"], str)):
+            key = (arguments["query"], step.description, step.expected_output,
+                   step.completion_criteria)
+            if key in searches:
+                ids[step.id] = searches[key]
+                continue
+            searches[key] = ids[step.id] = uuid4()
+        else:
+            ids[step.id] = uuid4()
         tasks.append(Task(
             id=ids[step.id],
             description=step.description,
             capability=step.capability,
             arguments=arguments,
-            dependencies=tuple(ids[dep] for dep in step.dependencies),
+            dependencies=tuple(dict.fromkeys(ids[dep] for dep in step.dependencies)),
             expected_output=step.expected_output,
             completion_criteria=step.completion_criteria,
             requires_approval=(
@@ -151,16 +167,19 @@ class TaskPlanner:
     """Use an injected Gemini client for one proposal and at most one repair."""
 
     def __init__(
-        self, client: GeminiClient, *, max_tasks: int = 10, repair: bool = True
+        self, client: GeminiClient, *, max_tasks: int = 10, repair: bool = True,
+        retry_temporary: bool = False,
     ) -> None:
         if type(max_tasks) is not int or max_tasks < 1 or type(repair) is not bool:
             raise ValueError("Expected a positive task limit and boolean repair flag.")
         self._client = client
         self._limit = max_tasks
         self._repair = repair
+        self._retry_temporary = retry_temporary is True
 
     def create_plan(
-        self, objective: str | UserObjective, catalogue: Sequence[Capability]
+        self, objective: str | UserObjective, catalogue: Sequence[Capability],
+        *, employee_id: str | None = None,
     ) -> ExecutionPlan:
         """Accept only caller-approved capabilities, never objective-supplied policy."""
         started = time.monotonic()
@@ -175,6 +194,9 @@ class TaskPlanner:
             if len({item.name for item in entries}) != len(entries):
                 raise ValueError("Duplicate capability name.")
             allowed = {c.name: c for c in entries if c.availability == "implemented"}
+            profile = employee(employee_id) if employee_id is not None else None
+            if profile:
+                allowed = {k: v for k, v in allowed.items() if k in profile.allowed_tools}
             if not allowed:
                 raise UnsupportedObjective("No implemented capabilities available.")
             schema = _schema(list(allowed), self._limit)
@@ -182,6 +204,51 @@ class TaskPlanner:
                 f"{_INSTRUCTIONS}\nMaximum tasks: {self._limit}. Catalogue: "
                 + json.dumps([c.model_dump() for c in allowed.values()])
             )
+            if profile:
+                instructions += (
+                    f"\nEmployee: {profile.name} ({profile.id}). {profile.instructions} "
+                    + " ".join(profile.quality_criteria)
+                )
+            if "web_research" in allowed:
+                instructions += (
+                    "\nFor a public factual question needing web evidence use one "
+                    "web_research task per distinct fact. Its only argument is query, "
+                    "a concise public search phrase (1-400 characters). Never include "
+                    "private data. One search assesses multiple websites. Reuse one "
+                    "verified report across formats for the same fact. Do not split "
+                    "searches by source count, output format or paraphrase. Preserve "
+                    "separate searches for distinct facts or explicit source constraints. "
+                    "Dependencies are mandatory: include consumed results and required "
+                    "prerequisites only. Omit unrequested background research. "
+                    "Each export can cite only one report. Do not claim coverage of "
+                    "multiple reports in one file. It returns the cited findings itself. No "
+                    "general shareable fields. Do not add a text task to restate research."
+                )
+            if {"word", "pdf"} & allowed.keys():
+                instructions += (
+                    "\nFor listed document tools word (.docx) or pdf (.pdf), supply "
+                    "filename (ASCII letters, digits, underscores or hyphens plus extension) "
+                    "and content, a JSON string with title and optional subtitle, "
+                    "executive_summary, conclusions (string), recommendations (string array), "
+                    "sections (array of objects with heading, optional paragraphs, bullets, "
+                    "numbered (string arrays), page_break (boolean), tables (array of "
+                    "{headers: string[], rows: scalar[][]})). Optional task arguments "
+                    "research and value take direct web_research field report and calculator "
+                    "field value references respectively. List those dependencies. "
+                    "Supply one independent document task per format. Do not invent "
+                    "facts, citations, links or calculations. References are inserted automatically."
+                )
+            if "excel" in allowed:
+                instructions += (
+                    "\nExcel arguments: filename (letters, digits, _ or - plus .xlsx), "
+                    "and at least one of: sheets (JSON string encoding a list of "
+                    "{name, headers: string[], rows: scalar[][]}), summary (JSON string "
+                    "encoding one such table), value (direct calculator value reference), "
+                    "research (direct web_research report reference with field report). "
+                    "List all references as direct dependencies. Only artifact tools may use report. "
+                    "Never invent rows, numbers or URLs. Never supply formulas. "
+                    "Use only data explicitly given by the user or these references."
+                )
             if "calculator" in allowed:
                 instructions += (
                     "\nCalculator arguments: operation (add, subtract, multiply or "
@@ -205,7 +272,11 @@ class TaskPlanner:
                 )
             prompt = json.dumps({"objective": objective.text})
             for attempt in range(1 + int(self._repair)):
-                raw = self._client.generate_json(prompt, instructions, schema)
+                # Repairs and other structured tools keep their single request.
+                raw = self._client.generate_json(
+                    prompt, instructions, schema,
+                    retry_temporary=self._retry_temporary and attempt == 0,
+                )
                 try:
                     plan = _validate(raw, allowed, self._limit)
                 except ValueError as exc:
@@ -221,7 +292,7 @@ class TaskPlanner:
                     continue
                 count = len(plan.tasks)
                 status = "validated"
-                return plan
+                return bind_plan(plan, profile.id) if profile else plan
             raise PlanningError("Plan failed validation within the request budget.")
         except UnsupportedObjective:
             status = "unsupported"

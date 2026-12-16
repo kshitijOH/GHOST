@@ -6,25 +6,40 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import Lock
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, StrictBool
 
 from ghost.core.budget import RequestBudget
 from ghost.core.models import (
+    DocumentArtifact,
+    ExcelArtifact,
     ApprovalRequest, ApprovalStatus, Count, ExecutionError, ExecutionPlan,
     ExecutionEvent, FailureReason, LogEntry, OutputRef, Record, RecoveryDecision,
-    Task, TaskStatus, VerificationResult, VerificationStatus, utc_now,
+    Task, TaskStatus, Text, VerificationResult, VerificationStatus, utc_now,
 )
 from ghost.core.recovery import RecoveryPolicy
 from ghost.core.state import AgentState
 from ghost.core.verifier import ResultVerifier
-from ghost.tools.registry import ApprovalChallenge, Outcome, ToolRegistry
+from ghost.tools.research import ResearchReport, identity
+from ghost.tools.registry import ApprovalChallenge, Outcome, ToolRegistry, resolve_reference
 
 logger = logging.getLogger(__name__)
 
 
+class ResearchSupplement(Record):
+    """Trusted caller's objective-specific exception for a nonessential lookup."""
+
+    objective: Text
+    required_query: Text
+    optional_query: Text
+    minimum_hosts: int = Field(default=2, strict=True, ge=2)
+    exports: frozenset[Literal["excel", "word", "pdf"]] = Field(min_length=1)
+
+
 class ExecutionPolicy(Record):
+    supplement: ResearchSupplement | None = None
     max_tasks: int = Field(default=10, strict=True, gt=0)
     max_invocations: Count = 10
     max_seconds: float = Field(default=120, strict=True, gt=0, allow_inf_nan=False)
@@ -192,9 +207,7 @@ class TaskExecutor:
                 ):
                     raise ValueError("Invalid reference.")
                 spec = self._registry.lookup(source.invocation.tool)
-                if value.field not in spec.shareable_fields:
-                    raise ValueError("Private field.")
-                value = source.output.model_dump(mode="python")[value.field]
+                value = resolve_reference(spec, source.output, task.capability, name, value.field)
             args[name] = value
         return args
 
@@ -229,6 +242,7 @@ class TaskExecutor:
                 status=VerificationStatus.NOT_APPLICABLE,
             )
         event = ExecutionEvent(
+            employee_id=state.employee_id,
             execution_id=state.execution_id, task_id=task.id,
             tool=None if error == "unknown_tool" else task.capability,
             status=status, timestamp=now, duration_ms=duration, error=error,
@@ -239,6 +253,7 @@ class TaskExecutor:
             recovery_attempt=counts.get(task.id, 0), recovery_decision=decision,
         )
         log = LogEntry(
+            employee_id=state.employee_id,
             event="retry_scheduled" if recovering else _LOGS[status],
             task_id=task.id, timestamp=now,
         )
@@ -254,8 +269,12 @@ class TaskExecutor:
             errors.append(ExecutionError(
                 task_id=task.id, category=category, retryable=recovering,
             ))
-            if not recovering and not self._policy.continue_independent:
-                run.stopped = True
+            if not recovering:
+                if self._policy.supplement and task.capability == "web_research":
+                    if not self._optional_failure(run, task, error):
+                        run.stopped = True
+                elif not self._policy.continue_independent:
+                    run.stopped = True
         run.state = state.updated(
             plan=ExecutionPlan(tasks=tasks),
             completed_task_ids=[
@@ -275,6 +294,39 @@ class TaskExecutor:
                 self._on_event(event)
             except Exception:
                 logger.warning("Execution event callback failed.")
+
+    def _optional_failure(self, run: _Run, task: Task, error: FailureReason) -> bool:
+        """Allow only independent local exports backed by a completed report."""
+        rule = self._policy.supplement
+        if (not rule or rule.objective != run.state.objective.text
+                or rule.required_query == rule.optional_query
+                or task.capability != "web_research" or task.requires_approval
+                or task.arguments != {"query": rule.optional_query}
+                or error not in {"timeout", "temporary", "empty_output"}):
+            return False
+        tasks = run.state.plan.tasks
+        pending = [t for t in tasks if t.id != task.id and t.status == TaskStatus.PENDING]
+        local = {spec.name for spec in self._registry.discover(available=True)
+                 if spec.side_effect == "local"}
+        if {t.capability for t in pending} != rule.exports or not rule.exports <= local:
+            return False
+        verified = {v.task_id for v in run.state.verifications if v.passed}
+        primary = [t for t in tasks if t.id in verified and t.capability == "web_research"
+                   and t.arguments == {"query": rule.required_query}]
+        if len(primary) != 1:
+            return False
+        source_id = primary[0].id
+        report = run.results[source_id].output
+        if not isinstance(report, ResearchReport) or report.status != "corroborated":
+            return False
+        cited = {f.source_id for f in report.findings}
+        hosts = {identity(s.url)[0] for s in report.sources if s.id in cited}
+        ref = OutputRef(task_id=source_id, field="report")
+        return len(hosts) >= rule.minimum_hosts and all(
+            t.arguments.get("research") == ref and source_id in t.dependencies
+            and set(t.dependencies) <= verified
+            for t in pending
+        )
 
     def _drive(self, run: _Run, *, stop: bool = False) -> ExecutionSummary:
         for task in run.state.plan.tasks:
@@ -367,6 +419,8 @@ class TaskExecutor:
             )
             duration = outcome.result.duration_ms or 0
             if proof.passed:
+                if isinstance(outcome.output, (ExcelArtifact, DocumentArtifact)):
+                    changes["artifacts"] = [*run.state.artifacts, outcome.output]
                 self._transition(
                     run, task, TaskStatus.COMPLETED, proof=proof, duration=duration,
                     decision=(
@@ -421,16 +475,18 @@ class TaskExecutor:
     def _invoke(
         self, run: _Run, task: Task, args: dict, review: bool
     ) -> tuple[Outcome, dict]:
-        # One provider attempt per dispatch. Only this engine owns recovery.
+        # Read-only composite tools may need a second, distinct provider call.
+        spec = self._registry.lookup(task.capability)
+        calls = spec.request_limit if spec.side_effect == "provider_request" and not review else 1
         limit = self._policy.max_api_requests
         with run.budget.scope(
-            deadline=run.deadline, single=True,
-            allowance=None if limit is None else limit - run.requests,
+            deadline=run.deadline, single=calls == 1,
+            allowance=calls if limit is None else min(calls, limit - run.requests),
         ) as scope:
             outcome = self._registry.invoke(
                 task.capability, args, execution_id=run.state.execution_id,
                 task_id=task.id, require_approval=review,
-                challenge=run.challenge,
+                challenge=run.challenge, employee_id=run.state.employee_id,
             )
             run.requests += scope.requests + int(scope.prepaid)
         run.results[task.id] = outcome

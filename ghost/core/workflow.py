@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from langsmith import tracing_context
 
+from ghost.agents.employees import employee
 from ghost.core.budget import LimitReached, RequestBudget
 from ghost.core.executor import ExecutionPolicy, ExecutionSummary, TaskExecutor
 from ghost.core.llm_client import GeminiError
@@ -28,7 +29,7 @@ from ghost.core.planner import (
 from ghost.core.recovery import RecoveryPolicy
 from ghost.core.state import AgentState, initialize_state
 from ghost.tools.builtin import TextRequest
-from ghost.tools.registry import ToolRegistry
+from ghost.tools.registry import ToolRegistry, permits_reference
 
 Status = Literal[
     "completed", "partial", "failed", "blocked", "inconclusive", "awaiting_approval"
@@ -57,6 +58,7 @@ class _Session:
     candidate: ExecutionPlan | None
     executor: TaskExecutor
     budget: RequestBudget
+    employee_id: str | None = None
     summary: ExecutionSummary | None = None
     nodes: list[str] = field(default_factory=list)
 
@@ -144,7 +146,7 @@ class GhostWorkflow:
     def _objective(self, frame: _Frame, runtime: Runtime[_Session]) -> dict:
         session = runtime.context
         try:
-            state = initialize_state(session.objective)
+            state = initialize_state(session.objective, employee_id=session.employee_id)
             state = AgentState.model_validate(
                 dict(state) | {"execution_id": UUID(frame["execution_id"])}
             )
@@ -168,7 +170,8 @@ class GhostWorkflow:
         try:
             with session.budget.scope():
                 session.candidate = self._planner.create_plan(
-                    state.objective, self._registry.catalogue()
+                    state.objective, self._registry.catalogue(employee_id=state.employee_id),
+                    **({"employee_id": state.employee_id} if state.employee_id else {}),
                 )
         except LimitReached:
             result = {"route": "failure", "error": "api_budget"}
@@ -180,7 +183,7 @@ class GhostWorkflow:
             result = {"route": "failure", "error": "planning_provider_error"}
         else:
             result = {"route": "validate_plan"}
-        # The planner uses one SDK attempt per proposal, including its single repair.
+        # Count transport retries and any schema repair against the same planning budget.
         if session.budget.used > 1:
             state = state.updated(retry_counts={
                 **state.retry_counts, "planning": session.budget.used - 1,
@@ -214,13 +217,17 @@ class GhostWorkflow:
                             names.remove(key)
                 if not required <= names <= fields.keys():
                     raise ValueError("Invalid tool argument names.")
-                for value in task.arguments.values():
+                for name, value in task.arguments.items():
+                    if (spec.name in {"excel", "word", "pdf"} and name in {"value", "research"}
+                            and not isinstance(value, OutputRef)):
+                        raise ValueError("Expected an artifact dependency.")
                     if isinstance(value, OutputRef) and (
                         value.task_id not in task.dependencies
-                        or value.field not in shared.get(value.task_id, ())
+                        or value.task_id not in shared
+                        or not permits_reference(shared[value.task_id], spec.name, name, value.field)
                     ):
                         raise ValueError("Invalid output reference.")
-                shared[task.id] = spec.shareable_fields
+                shared[task.id] = spec
             state = (
                 attach_plan(state, plan) if frame["source"] == "planner"
                 else state.updated(plan=plan)
@@ -315,7 +322,8 @@ class GhostWorkflow:
         state = AgentState.model_validate_json(frame["agent"])
         if state.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
             state = state.updated(final_result=FinalResult(
-                status=state.status, summary=f"Workflow outcome {status}."
+                status=state.status, summary=f"Workflow outcome {status}.",
+                artifact_ids=tuple(a.id for a in state.artifacts),
             ))
         session = runtime.context
         if session.summary:
@@ -324,9 +332,11 @@ class GhostWorkflow:
 
     def run(
         self, objective: str | UserObjective, *, plan: ExecutionPlan | None = None,
-        execution_id: UUID | None = None,
+        execution_id: UUID | None = None, employee_id: str | None = None,
         on_event: Callable[[ExecutionEvent], None] | None = None,
     ) -> WorkflowResult:
+        if employee_id is not None and employee_id != "auto":
+            employee(employee_id)
         key = uuid4() if execution_id is None else execution_id
         if not isinstance(key, UUID):
             raise ValueError("Expected a UUID execution ID.")
@@ -341,7 +351,7 @@ class GhostWorkflow:
         )
         return self._stream(
             key, {"execution_id": str(key), "iterations": 0, "source": "none"},
-            _Session(objective, plan, executor, budget), on_event,
+            _Session(objective, plan, executor, budget, employee_id), on_event,
         )
 
     def resume(

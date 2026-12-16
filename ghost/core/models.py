@@ -111,7 +111,13 @@ class OutputChecks(Record):
     _safe_values = field_validator("expected_values")(_public_arguments)
 
 
+EmployeeId = Literal[
+    "research_analyst", "data_analyst", "document_specialist", "executive_assistant",
+]
+
+
 class Task(Record):
+    employee_id: EmployeeId | None = None
     checks: OutputChecks = Field(default_factory=OutputChecks)
     id: UUID = Field(default_factory=uuid4)
     description: Text
@@ -156,7 +162,7 @@ class ToolInvocation(Record):
 ToolError = Literal[
     "unknown_tool", "unavailable", "invalid_input", "approval_required",
     "invalid_output", "provider_error", "execution_failed", "timeout", "limit",
-    "empty_output",
+    "empty_output", "invalid_extraction", "invalid_evidence",
     "temporary", "authentication", "permission_denied", "quota",
 ]
 FailureReason = Literal[
@@ -229,6 +235,7 @@ class RecoveryDecision(StrEnum):
 
 
 class ExecutionEvent(Record):
+    employee_id: EmployeeId | None = None
     execution_id: UUID
     task_id: UUID
     tool: ArgumentName | None
@@ -278,6 +285,20 @@ class Artifact(Record):
     created_at: Timestamp = Field(default_factory=utc_now)
 
 
+class DocumentArtifact(Artifact):
+    relative_path: Text
+    file_type: Literal["docx", "pdf"]
+    page_count: int | None = Field(default=None, strict=True, gt=0)
+    verification: Literal["passed"] = "passed"
+
+
+class ExcelArtifact(Artifact):
+    relative_path: Text
+    file_type: Literal["xlsx"] = "xlsx"
+    worksheet_count: int = Field(strict=True, ge=1, le=10)
+    verification: Literal["passed"] = "passed"
+
+
 class ApprovalRequest(Record):
     id: UUID = Field(default_factory=uuid4)
     invocation_id: UUID
@@ -303,6 +324,7 @@ class FinalResult(Record):
 class LogEntry(Record):
     """Dashboard events deliberately have no free-form message field."""
 
+    employee_id: EmployeeId | None = None
     event: Literal[
         "execution_created", "task_started", "task_completed", "task_failed",
         "retry_scheduled", "approval_requested", "verification_failed",

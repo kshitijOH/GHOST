@@ -17,9 +17,129 @@ step, recover from routine failures and let the user control external actions.
 
 Day 1, Phase 3 is complete. In Step 8, the compiled LangGraph workflow
 ran a live Gemini-generated plan with six calculator operations and one
-Gemini summary. All 283 offline tests passed. The Streamlit preview remains static.
-The dashboard cannot submit or execute tasks. Research, file generation,
+Gemini summary. The Phase 3 suite passed 283 tests. The Streamlit preview remains static.
+The dashboard cannot submit or execute tasks. Full-page research,
 other integrations, persistence and deployment remain planned.
+
+Day 1, Phase 4, Step 1B is complete. The standalone Tavily client returned
+five results from one live basic search. All 314 offline tests passed.
+See the [development tracker](docs/PHASE4.md).
+
+## Phase 4, Step 6E — Integrated acceptance passed
+
+The automatically selected Executive Assistant reused one cited research
+report and one calculator result across local XLSX, DOCX and PDF exports.
+All three files passed readback. A separate live Data Analyst calculation
+passed. The cycle used three Gemini and one Tavily request. The offline
+suite passed 438 tests. See the [acceptance record](docs/PHASE4.md#step-6e--integrated-acceptance-passed).
+
+Run `.venv/bin/python -m pytest -q` offline. A new invocation of
+`.venv/bin/python -m scripts.check_phase4` contacts both providers and
+uses fresh limits of four Gemini and two Tavily attempts. Check account
+eligibility and quota before starting. Local artifacts are ignored by Git.
+
+## Phase 4, Step 5 — Specialised employees
+
+Pass an employee ID to `GhostWorkflow.run` or use `employee_id="auto"`.
+The available tools are the intersection of the profile below and the
+configured registry. Workflow calls without this option retain the existing
+caller-selected catalogue.
+
+| Employee | ID | Permitted tools |
+| --- | --- | --- |
+| Research Analyst | `research_analyst` | web_research |
+| Data Analyst | `data_analyst` | calculator, excel, gemini_text |
+| Document Specialist | `document_specialist` | word, pdf, gemini_text |
+| Executive Assistant | `executive_assistant` | All six listed tools |
+
+This example exercises automatic routing with a supplied offline plan.
+
+```python
+from ghost.core.workflow import GhostWorkflow
+from ghost.tools.builtin import build_registry
+from scripts.demo_executor import calculator_plan
+
+workflow = GhostWorkflow(build_registry())
+result = workflow.run("Calculate and double the sum", employee_id="auto",
+                      plan=calculator_plan())
+assert result.state.employee_id == "data_analyst"
+assert result.status == "completed"
+```
+
+One matching role selects that specialist. Ambiguous or cross-functional
+requests go to the Executive Assistant. Selection uses local rules and
+consumes no provider requests. Use an explicit ID to pin permissions.
+The complete offline suite passed 400 tests. Step 6E subsequently verified both selection modes live.
+
+## Phase 4, Step 4 — Word and PDF reports
+
+Use `build_registry(documents=True)` for the local `word` and `pdf` tools.
+The same validated content can drive both. A report may include a calculator
+result or citations from verified research when those dependencies are available.
+See the [document architecture](docs/ARCHITECTURE.md#word-and-pdf-reports).
+
+```sh
+.venv/bin/python -m scripts.demo_documents
+.venv/bin/python -m pytest -q tests/test_documents.py
+```
+
+The demo uses labelled test data, a supplied plan and the real calculator.
+It prints private task-relative paths under `outputs/`. Both artifacts are
+reopened and checked. The offline suite passed 381 tests. Step 6E verified live exports.
+
+## Phase 4, Step 3 — Excel workbooks
+
+Enable local XLSX creation with `build_registry(excel=True)`. To include
+research, use `build_registry(client, search=search, excel=True)`.
+The planner can select `excel` for supplied tables and verified direct
+dependencies. Each workbook is reopened and checked before reporting success.
+
+Run the offline demonstration and tests from the project root.
+
+```sh
+.venv/bin/python -m scripts.demo_excel
+.venv/bin/python -m pytest -q tests/test_excel.py
+```
+
+The demo uses a supplied plan and labelled test data. It writes a new
+`outputs/<task-id>/GHOST_test_data.xlsx` and prints its relative path.
+Only the demo's exact total formula is authorised. Excel must recalculate
+it when opened. The Calculation sheet contains the independently computed
+number. The complete offline suite passed 356 tests.
+
+## Phase 4, Step 2 — Cited web research
+
+Pass `build_registry(client, search=search)` to `GhostWorkflow` with
+`TaskPlanner(client)`, where `client` is a configured GeminiClient and
+`search` a TavilySearchClient. The planner can choose `web_research` for
+a public factual question. Read the report in the workflow summary's
+task output. Match each finding's source ID to its title and original URL.
+Use only public inputs. Snippets are sent to Gemini for extraction.
+
+- Offline checks run with `.venv/bin/python -m pytest -q tests/test_research.py`.
+- `.venv/bin/python -m scripts.test_research_workflow` starts a **new live**
+  run with up to two Tavily and four Gemini attempts.
+- The first run retrieved four cited answers but ended inconclusive.
+  The corrected assessment passed offline. All 334 tests passed.
+  See the [validation record](docs/PHASE4.md) for limitations.
+
+## Standalone Tavily search
+
+Set `TAVILY_API_KEY` in the ignored project `.env` or process environment.
+Only search needs this credential. Use public, non-sensitive queries.
+
+```python
+from ghost.core.tavily_client import TavilySearchClient
+
+client = TavilySearchClient()
+results = client.search("Python pathlib documentation", max_results=3)
+```
+
+Each result has a title, original URL, snippet and optional score. Treat all
+fields as untrusted. A search hit alone cannot establish factual accuracy.
+Run `.venv/bin/python -m pytest -q tests/test_tavily_client.py` offline.
+Running `.venv/bin/python -m scripts.test_tavily_connection` separately
+uses one live search attempt and may consume free-tier credit.
 
 ## Live business workflow
 
@@ -179,7 +299,9 @@ Only implemented capabilities are offered. The default
 limit is ten tasks. Use `attach_plan(state, plan)` to return a new pending
 state containing the validated plan. These calls never execute tasks.
 Planning uses Gemini quota and can make one additional request to repair
-invalid output. Set `repair=False` to limit it to one request.
+invalid output. Set `repair=False` to disable schema repair.
+Provider retries default to off for structured requests. Opt in with
+`TaskPlanner(client, retry_temporary=True)` for the initial proposal only.
 
 After checking the free-tier settings below, run the optional live check
 with `python -m scripts.test_planner`. It uses only Gemini text generation
@@ -223,10 +345,10 @@ one observation. The client always uses the configured model.
 
 ## Planned features and roadmap
 
-- **P0 remaining** — Connect the dashboard, research with source links,
-  generate and verify Excel, Word and PDF files, and deploy with authentication
+- **P0 remaining** — Connect the dashboard, deepen source verification,
+  and deploy with authentication
   and quotas after explicit approval.
-- **P1** — Add specialised employees, persistent memory, task history,
+- **P1** — Add persistent memory, task history,
   human approval, Google Sheets, Gmail and scheduled runs.
 - **P2** — Explore MCP, Playwright, multi-agent collaboration, advanced
   retrieval and further enterprise integrations.
@@ -235,8 +357,7 @@ one observation. The client always uses the configured model.
 
 Python 3.12 is the target runtime. Streamlit will pass objectives to a
 LangGraph workflow. Pydantic validates structured Gemini plans.
-Tools will use Tavily for research and openpyxl, python-docx and ReportLab
-for documents. Supabase will store user-scoped history. GitHub Actions will
+Research uses Tavily. Excel uses openpyxl. Word and PDF generation use python-docx and ReportLab. Supabase will store user-scoped history. GitHub Actions will
 run checks and schedules, with Streamlit Community Cloud hosting the UI.
 
 See the [architecture documentation](docs/ARCHITECTURE.md) for boundaries and

@@ -49,3 +49,6 @@ def load_settings() -> Settings:
         supabase_url=secret("SUPABASE_URL"),
         supabase_key=secret("SUPABASE_KEY"),
     )
+
+# Fixed application-owned root. Tool arguments never select a directory.
+OUTPUT_DIR = ENV_FILE.parent / "outputs"

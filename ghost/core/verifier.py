@@ -10,10 +10,13 @@ from typing import Protocol
 from uuid import UUID
 
 from ghost.core.models import (
+    DocumentArtifact,
+    ExcelArtifact,
     FailureReason, OutputRef, Record, Task, VerificationResult, VerificationStatus,
 )
 from ghost.tools.builtin import Calculation, CalculationResult, TextRequest, TextResult
-from ghost.tools.registry import Outcome, ToolRegistry
+from ghost.tools.registry import Outcome, ToolRegistry, resolve_reference
+from ghost.tools.research import ResearchReport
 
 
 class SemanticReviewer(Protocol):
@@ -106,9 +109,7 @@ class ResultVerifier:
                     return False
                 source = prior[value.task_id]
                 spec = self._registry.lookup(source.invocation.tool)
-                if value.field not in spec.shareable_fields:
-                    return False
-                value = source.output.model_dump(mode="python")[value.field]
+                value = resolve_reference(spec, source.output, task.capability, key, value.field)
             # The sole allowed correction preserves the operation and both operands.
             if (
                 task.capability == "calculator" and key == "operation"
@@ -189,6 +190,24 @@ class ResultVerifier:
                 expected = _arithmetic(inputs)
                 if type(output.value) is not type(expected) or output.value != expected:
                     return report("wrong_value")
+            elif call.tool in {"word", "pdf"}:
+                kind = "docx" if call.tool == "word" else "pdf"
+                if (not isinstance(output, DocumentArtifact) or output.task_id != task.id
+                        or output.filename != inputs.filename or not output.size_bytes
+                        or output.file_type != kind or (kind == "pdf" and not output.page_count)
+                        or output.relative_path != f"outputs/{task.id.hex}/{inputs.filename}"):
+                    return report("mismatched_result")
+            elif call.tool == "excel":
+                if (not isinstance(output, ExcelArtifact) or output.task_id != task.id
+                        or output.filename != inputs.filename or not output.size_bytes
+                        or output.worksheet_count != len(inputs.tables())
+                        or output.relative_path != f"outputs/{task.id.hex}/{inputs.filename}"):
+                    return report("mismatched_result")
+            elif call.tool == "web_research":
+                if not isinstance(output, ResearchReport) or output.query != inputs.query:
+                    return report("mismatched_result")
+                if output.status != "corroborated":
+                    return report("semantic_review", uncertain=True)
             elif call.tool == "gemini_text":
                 if not isinstance(output, TextResult) or not output.text.strip():
                     return report("empty_output")

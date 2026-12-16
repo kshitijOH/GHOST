@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, StrictBool, model_validator
 
+from ghost.agents.employees import employee
 from ghost.core.budget import LimitReached, active_scope
 from ghost.core.llm_client import GeminiError
 from ghost.core.models import (
@@ -24,6 +25,7 @@ from ghost.core.models import (
 )
 from ghost.core.planner import Capability
 from ghost.core.state import AgentState
+from ghost.core.tavily_client import SearchError
 
 logger = logging.getLogger(__name__)
 Name = Annotated[Text, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
@@ -41,6 +43,8 @@ class ToolSpec(Record):
     side_effect: Literal["local", "provider_request", "external_write"]
     requires_approval: StrictBool = True
     shareable_fields: tuple[Name, ...] = ()
+    pass_task_id: StrictBool = False
+    request_limit: Literal[1, 2] = 1
     request_timeout_ms: int | None = Field(default=None, strict=True, gt=0)
 
     @model_validator(mode="after")
@@ -87,7 +91,34 @@ class Outcome:
 
 
 Reviewer = Callable[[ApprovalChallenge], ApprovalDecision | None]
-Handler = Callable[[Record], object]
+Handler = Callable[..., object]
+
+
+def permits_reference(source: ToolSpec, target: str, argument: str, field: str) -> bool:
+    """Only document tools may consume a whole research report, never a nested field."""
+    artifact = target in {"excel", "word", "pdf"}
+    if source.name == "web_research":
+        return artifact and (argument, field) == ("research", "report")
+    if artifact:
+        return source.name == "calculator" and argument == field == "value"
+    return field in source.shareable_fields
+
+
+def resolve_reference(source: ToolSpec, output: Record, target: str,
+                      argument: str, field: str):
+    if not permits_reference(source, target, argument, field):
+        raise ValueError("Private field.")
+    if source.name == "web_research":
+        return output
+    return output.model_dump(mode="python")[field]
+
+
+class ResearchValidationError(ValueError):
+    """A local failure code only. Never expose provider output in errors."""
+
+    def __init__(self, code: Literal["invalid_extraction", "invalid_evidence"]):
+        self.code = code
+        super().__init__(code)
 
 
 class ToolRegistry:
@@ -141,10 +172,14 @@ class ToolRegistry:
             and (available is None or available is spec.available)
         )
 
-    def catalogue(self, *, category: str | None = None) -> tuple[Capability, ...]:
+    def catalogue(
+        self, *, category: str | None = None, employee_id: str | None = None,
+    ) -> tuple[Capability, ...]:
+        profile = employee(employee_id) if employee_id is not None else None
         return tuple(
             spec.capability()
             for spec in self.discover(category=category, available=True)
+            if not profile or spec.name in profile.allowed_tools
         )
 
     def _review(
@@ -170,7 +205,7 @@ class ToolRegistry:
     def invoke(
         self, name: str, arguments: dict, *, execution_id: UUID, task_id: UUID,
         require_approval: bool = False,
-        challenge: ApprovalChallenge | None = None,
+        challenge: ApprovalChallenge | None = None, employee_id: str | None = None,
     ) -> Outcome:
         """Dispatch one call. Only trusted callers supply execution context."""
         start = time.monotonic()
@@ -206,6 +241,8 @@ class ToolRegistry:
             )
             return Outcome(call, result, output, decision)
 
+        if employee_id is not None and call.tool not in employee(employee_id).allowed_tools:
+            return finish("permission_denied")
         if call.tool not in self._entries:
             return finish("unknown_tool")
         spec, handler = self._entries[call.tool]
@@ -227,9 +264,19 @@ class ToolRegistry:
             scope = active_scope.get()
             if scope:
                 scope.before_handler(spec.side_effect == "provider_request")
-            raw = handler(inputs)
+            raw = handler(inputs, call.task_id) if spec.pass_task_id else handler(inputs)
         except LimitReached:
             return finish("limit")
+        except ResearchValidationError as exc:
+            return finish(exc.code)
+        except SearchError as exc:
+            code = {
+                "authentication": "authentication", "missing_key": "authentication",
+                "forbidden": "permission_denied", "quota": "quota", "rate_limit": "quota",
+                "timeout": "timeout", "network": "temporary", "service": "temporary",
+                "empty": "empty_output", "malformed": "invalid_output",
+            }.get(exc.code, "provider_error")
+            return finish(code)
         except GeminiError as exc:
             return finish(exc.code, attempt_limit=exc.attempt_limit)
         except ConnectionError:
@@ -260,5 +307,5 @@ class ToolRegistry:
             raise ValueError("Task dependencies are incomplete.")
         return self.invoke(
             task.capability, arguments, execution_id=state.execution_id,
-            task_id=task.id, require_approval=task.requires_approval,
+            task_id=task.id, require_approval=task.requires_approval, employee_id=state.employee_id,
         )

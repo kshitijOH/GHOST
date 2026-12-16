@@ -69,6 +69,7 @@ realtime==2.34.2
 referencing==0.37.0
 regex==2026.12.10
 reportlab==5.1.3
+pypdf==7.4.0
 requests==2.34.2
 requests-toolbelt==1.0.0
 rpds-py==2026.9.1
