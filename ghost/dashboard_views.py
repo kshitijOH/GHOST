@@ -1,0 +1,264 @@
+"""Dashboard views with allowlisted approval details and provider diagnostics."""
+
+import json
+import re
+from functools import partial
+from urllib.parse import urlsplit
+
+import streamlit as st
+
+from ghost.agents.employees import EMPLOYEES
+from ghost.core.models import (
+    ExecutionEvent, ExecutionPlan, RecoveryDecision, TaskStatus,
+)
+from ghost.core.workflow import WorkflowResult
+from ghost.dashboard import DashboardSession
+from ghost.tools.builtin import CalculationResult, TextResult
+from ghost.tools.research import ResearchReport
+
+STATUS = {
+    TaskStatus.PENDING: "Pending",
+    TaskStatus.RUNNING: "Executing",
+    TaskStatus.COMPLETED: "Completed",
+    TaskStatus.FAILED: "Failed",
+    TaskStatus.BLOCKED: "Blocked",
+    TaskStatus.AWAITING_APPROVAL: "Approval required",
+}
+OUTCOMES = {
+    "completed": "Completed", "partial": "Partially completed", "failed": "Failed",
+    "blocked": "Blocked", "inconclusive": "Inconclusive",
+    "awaiting_approval": "Approval required",
+}
+REASONS = {
+    "planning_provider_error": "Planning failed. Check the provider status below.",
+    "invalid_objective": "The objective failed validation.",
+    "invalid_plan": "The proposed plan failed validation. Simplify the objective or choose another employee.",
+    "unsupported_objective": "Available tools cannot fulfil this objective.",
+    "planner_unavailable": "Planning is unavailable.",
+    "dependency": "A required task did not pass verification.",
+    "policy": "Skipped because the execution policy stopped further work.",
+    "semantic_review": "Available checks could not establish completion.",
+    "task_failed": "A task failed. See the task checks below.",
+    "api_budget": "The request budget was exhausted.",
+    "iteration_limit": "The workflow reached its iteration limit.",
+    "task_limit": "The plan exceeded the task limit.",
+    "inconclusive": "The evidence was inconclusive.",
+    "blocked": "Execution was blocked.",
+}
+
+
+def _text(value: str) -> str:
+    # Defence in depth for free text already validated by the domain models.
+    if re.search(r"(?i)system (?:prompt|instruction)|developer message|chain.of.thought|"
+                 r"<think|hidden reasoning|authorization|password|api[ _-]?key|access.token|"
+                 r"bearer\s|://\S*[?#]|[\w-]{40,}", value):
+        return "[Sensitive text withheld]"
+    return value
+
+
+def _progress(statuses):
+    total = len(statuses)
+    done = sum(status == TaskStatus.COMPLETED for status in statuses.values())
+    st.progress(done / total, text=f"{done} of {total} tasks completed")
+
+
+class LivePlan:
+    """Transient callback display, updated exclusively by LangGraph emissions."""
+
+    def __init__(self):
+        self.slot = st.empty()
+        self.statuses = {}
+        self.descriptions = {}
+
+    def plan(self, plan: ExecutionPlan) -> None:
+        self.descriptions = {task.id: _text(task.description) for task in plan.tasks}
+        self.statuses = {task.id: task.status for task in plan.tasks}
+        self.render()
+
+    def event(self, event: ExecutionEvent) -> None:
+        if event.task_id in self.statuses:
+            self.statuses[event.task_id] = event.status
+            self.render()
+
+    def render(self):
+        with self.slot.container():
+            _progress(self.statuses)
+            for i, (task_id, status) in enumerate(self.statuses.items(), 1):
+                st.text(f"T{i} · {STATUS[status]} · {self.descriptions[task_id]}")
+
+
+def _output(output) -> None:
+    if isinstance(output, CalculationResult):
+        st.text(f"Result: {output.value}")
+    elif isinstance(output, TextResult):
+        st.text(_text(output.text))
+        st.caption("Text checks do not establish factual accuracy.")
+    elif isinstance(output, ResearchReport):
+        st.text(f"Evidence: {output.status}")
+        st.text(output.limitations)
+        sources = {source.id: source for source in output.sources}
+        for finding in output.findings:
+            source = sources[finding.source_id]
+            url = urlsplit(source.url)._replace(query="", fragment="").geturl()
+            location = _text(url)
+            if location != url:
+                location = _text(urlsplit(url).hostname or "")
+            st.text(f"[{source.id}] {_text(source.title)}\n{location}\n"
+                    f"{_text(finding.answer)} — {_text(finding.quote)}")
+
+
+def render_execution(result: WorkflowResult) -> None:
+    """Render a completed or interrupted snapshot without invoking the workflow."""
+    label = "Local check" if result.plan_source == "supplied" else "Assignment"
+    st.subheader(f"{label} · {OUTCOMES[result.status]}")
+    if result.error:
+        st.caption(REASONS.get(result.error, "Execution stopped before completion."))
+    state = result.state
+    if not state or not state.plan:
+        st.caption("No validated plan is available.")
+        return
+    numbers = {task.id: i for i, task in enumerate(state.plan.tasks, 1)}
+    _progress({task.id: task.status for task in state.plan.tasks})
+    st.caption("Supplied local plan" if result.plan_source == "supplied" else "Validated planner output")
+    proofs = {proof.task_id: proof for proof in state.verifications}
+    for task in state.plan.tasks:
+        proof = proofs.get(task.id)
+        role = EMPLOYEES.get(task.employee_id or state.employee_id)
+        deps = ", ".join(f"T{numbers[dep]}" for dep in task.dependencies) or "None"
+        with st.container(border=True):
+            st.markdown(f"**T{numbers[task.id]} · {STATUS[task.status]}**")
+            st.text(_text(task.description))
+            st.text(f"{role.name if role else 'Unassigned'}  ·  {task.capability}  ·  Depends on: {deps}")
+            check = proof.status.value.replace("_", " ") if proof else "not run"
+            st.text(f"Verification: {check}")
+            if task.status == TaskStatus.FAILED and task.capability in {"excel", "word", "pdf"}:
+                st.caption("Document task failed. Check source data, file limits and output permissions.")
+            if check in {"failed", "inconclusive"}:
+                st.caption("Verification could not confirm this output. Review the inputs and evidence.")
+            if proof and proof.reason:
+                st.text(REASONS.get(proof.reason, proof.reason.replace("_", " ")))
+            for event in state.execution_events:
+                if event.task_id == task.id and event.recovery_decision != RecoveryDecision.NONE:
+                    action = event.recovery_decision.value.replace("_", " ")
+                    count = f" · attempt {event.recovery_attempt}" if event.recovery_attempt else ""
+                    reason = f" · {event.error.replace('_', ' ')}" if event.error else ""
+                    st.text(f"Recovery: {action}{count}{reason}")
+            outcome = result.summary.results.get(task.id) if result.summary else None
+            if (outcome and proof and proof.invocation_id == outcome.result.invocation_id
+                    and outcome.result.research_rejection):
+                detail = outcome.result.research_rejection.replace("_", " ")
+                st.text(f"Research rejection: {detail}")
+            if (outcome and outcome.output is not None and proof and proof.passed
+                    and proof.invocation_id == outcome.invocation.id
+                    and outcome.result.output_ref in proof.evidence_refs):
+                _output(outcome.output)
+            elif outcome and isinstance(outcome.output, ResearchReport):
+                st.text(f"Evidence: {outcome.output.status} · unverified")
+
+
+MIME_TYPES = {
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "pdf": "application/pdf",
+}
+
+
+def render_downloads(session: DashboardSession) -> None:
+    result = session.assignment
+    if not result or not result.state or not result.state.artifacts:
+        return
+    st.subheader("Deliverables")
+    for item in result.state.artifacts:
+        fetch = partial(session.download, result.execution_id, item.id)
+        try:
+            fetch()  # Check availability now. Recheck the same IDs on click.
+        except ValueError:
+            st.warning("A deliverable is unavailable or could not be verified.")
+            continue
+        with st.container(border=True):
+            st.text(item.filename)
+            st.caption(f"{item.file_type.upper()} · {item.size_bytes:,} bytes · Verification passed")
+            st.download_button(
+                f"Download {item.file_type.upper()}", data=fetch, file_name=item.filename,
+                mime=MIME_TYPES[item.file_type], key=f"download_{item.id}", on_click="ignore",
+            )
+
+
+PROVIDER_MESSAGES = {
+    "success": "Last request succeeded.",
+    "temporary_http_503": "HTTP 503 · Service temporarily unavailable. Wait before trying again.",
+    "temporary_http_429": "Rate limit reached. Wait before submitting more work.",
+    "rate_limit": "Rate limit reached. Wait before submitting more work.",
+    "quota": "Provider quota exhausted. Check the free-tier reset time.",
+    "limit": "Local limit reached. Check remaining requests and execution time.",
+    "authentication": "Authentication failed. Check local credentials.",
+    "missing_key": "Missing configuration. Check local credentials.",
+    "forbidden": "Access denied. Check provider permissions.",
+    "permission_denied": "Access denied. Check provider permissions.",
+    "unavailable": "Model unavailable. Check the configured model.",
+    "empty": "No results. Try a more specific research question.",
+    "malformed": "Invalid response. Review the task before trying again.",
+}
+
+
+def render_usage(session: DashboardSession) -> None:
+    st.subheader("Session usage")
+    st.caption("Local request budgets across assignments. Provider-wide quotas are unknown.")
+    for name, budget, status in session.providers:
+        used, left = budget.used, budget.remaining
+        st.text(f"{name} · {used} of {used + left} requests used · {left} remaining")
+        if not left:
+            st.caption("Session request budget exhausted. Further calls to this provider are blocked.")
+        if not status:
+            st.caption("No provider outcome recorded.")
+        elif status in {"network", "temporary", "service", "timeout", "transport"} or (
+            status.startswith("temporary_http_") and status not in PROVIDER_MESSAGES
+        ):
+            st.caption("Temporary service or network failure. Check connectivity and try later.")
+        else:
+            st.caption(PROVIDER_MESSAGES.get(status, "Request failed. Check provider configuration."))
+    for number, attempt in enumerate(session.gemini_attempts, 1):
+        reason = ""
+        if attempt.fallback_reason:
+            reason = f" · fallback after HTTP {attempt.fallback_reason.rsplit('_', 1)[-1]}"
+        outcome = attempt.outcome.replace("temporary_http_", "HTTP ").replace("_", " ")
+        st.text(f"Gemini request {number} · {attempt.model}{reason} · {outcome}")
+        if reason and attempt.outcome != "success":
+            st.caption("Both models failed for this request. No further automatic attempts.")
+    tokens = session.tokens
+    st.text("Gemini tokens · " + " · ".join(
+        f"{label} {tokens.get(label, 'unavailable')}" for label in ("Input", "Output", "Total")
+    ))
+    st.caption("Only reported token counts are included. Usage may be incomplete.")
+    if session.submitted:
+        st.text(f"Assignment execution time · {session.duration:.3f} s excluding approval waits")
+
+
+def render_approval(session: DashboardSession) -> None:
+    proposal = session.pending()
+    if not proposal:
+        st.warning("Approval unavailable. No action can be authorised here.")
+        return
+    call = proposal.invocation
+    state = session.assignment.state
+    task = next(t for t in state.plan.tasks if t.id == call.task_id)
+    employee = EMPLOYEES[task.employee_id or state.employee_id]
+    spec = session.registry.lookup(call.tool)
+    st.subheader("Approval required")
+    st.text(f"{employee.name} · {call.tool} · {spec.side_effect.replace('_', ' ')}")
+    st.text(_text(task.description))
+    if task.expected_output:
+        st.text(_text(task.expected_output))
+    args = json.loads(proposal.arguments_json)
+    if call.tool == "calculator":
+        st.text(f"{args['operation']} · {args['left']} and {args['right']}")
+    elif call.tool == "web_research":
+        st.text(_text(f"Tavily search · {args.get('query', '')}"))
+    elif call.tool == "gemini_text":
+        st.caption("Send task input to Gemini for text generation. Private prompts are hidden.")
+    elif call.tool in {"excel", "word", "pdf"}:
+        st.text(_text(f"Create local file · {args.get('filename', '')}"))
+    for label, approve in (("Approve", True), ("Reject", False)):
+        st.button(label, key=f"{label}_{call.id}", on_click=session.decide,
+                  args=(call.execution_id, call.id, approve),
+                  disabled=approve and spec.side_effect == "external_write")

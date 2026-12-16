@@ -3,7 +3,7 @@
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 import httpx2
@@ -11,9 +11,23 @@ from google import genai
 from google.genai import errors, types
 
 from ghost.config import load_settings
-from ghost.core.budget import RequestBudget, active_scope
+from ghost.core.budget import LimitReached, RequestBudget, active_scope
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProviderAttempt:
+    model: str
+    outcome: str
+    fallback_reason: str | None
+
+
+@dataclass
+class StructuredRecovery:
+    """One executor-owned structured request across permitted tool retries."""
+
+    _pending: str | None = field(default=None, init=False, repr=False)
 
 
 class GeminiError(RuntimeError):
@@ -73,11 +87,14 @@ class GeminiClient:
         self._outbound_budget = outbound_budget
         self._client: genai.Client | None = None
         self._model = ""
+        self._fallback: str | None = None
+        self.attempt_log: list[ProviderAttempt] = []
+        self.reported_tokens: dict[str, int] = {}
         self.last_stats: GenerationStats | None = None
         self.last_error: str | None = None
 
     @staticmethod
-    def _configuration() -> tuple[str, str]:
+    def _configuration() -> tuple[str, str, str | None]:
         settings = load_settings()
         model = settings.gemini_model
         if not model or not re.fullmatch(r"gemini-[a-z0-9.-]{1,64}", model):
@@ -87,7 +104,11 @@ class GeminiClient:
         key = settings.gemini_api_key.get_secret_value()
         if not key.isascii() or not key.isprintable() or " " in key or key in model:
             raise GeminiError("Check GEMINI_API_KEY.", code="authentication")
-        return model, key
+        fallback = settings.gemini_fallback_model
+        if fallback and (not re.fullmatch(r"gemini-[a-z0-9.-]{1,64}", fallback)
+                         or key in fallback):
+            raise GeminiError("Check GEMINI_FALLBACK_MODEL.")
+        return model, key, fallback if fallback != model else None
 
     def is_configured(self) -> bool:
         """Check local configuration without opening a connection."""
@@ -101,13 +122,14 @@ class GeminiClient:
 
     def _connect(self) -> genai.Client:
         if self._client is None:
-            model, key = self._configuration()
+            model, key, self._fallback = self._configuration()
             self._model = model
             budget = self._outbound_budget
 
             def count_request(request) -> None:
                 # The transport calls this before sending, even on unsuccessful attempts.
-                if budget is not None:
+                scope = active_scope.get()
+                if budget is not None and (scope is None or scope.budget is not budget):
                     budget.charge()
 
             self._client = genai.Client(
@@ -135,19 +157,24 @@ class GeminiClient:
         """Return completed text or raise ValueError or a sanitised GeminiError."""
         return self._generate(prompt, system_instruction, None, self._attempts)
 
+    @property
+    def request_available(self) -> bool:
+        return self._outbound_budget is None or self._outbound_budget.remaining > 0
+
     def generate_json(
         self, prompt: str, system_instruction: str, schema: dict, *,
-        retry_temporary: bool = False,
+        retry_temporary: bool = False, recovery: StructuredRecovery | None = None,
     ) -> str:
         """Retry transport/provider failures only on explicit opt-in. Never repair JSON."""
         if not schema:
             raise ValueError("A response schema is required.")
-        attempts = self._attempts if retry_temporary is True else 1
-        return self._generate(prompt, system_instruction, schema, attempts)
+        # Executor recovery owns backoff and dispatch. Never nest client retries.
+        attempts = self._attempts if retry_temporary is True and recovery is None else 1
+        return self._generate(prompt, system_instruction, schema, attempts, recovery)
 
     def _generate(
         self, prompt: str, system_instruction: str | None,
-        schema: dict | None, attempts: int,
+        schema: dict | None, attempts: int, recovery: StructuredRecovery | None = None,
     ) -> str:
         self.last_stats = None
         self.last_error = None
@@ -162,16 +189,28 @@ class GeminiClient:
         scope = active_scope.get()
         if scope and scope.single:
             attempts = 1
+        fallback_reason = None
+        if recovery is not None and scope and not scope.single:
+            fallback_reason, recovery._pending = recovery._pending, None
+        budget = self._outbound_budget
         for attempt in range(1, attempts + 1):
+            model = ""
+            before = budget.used if budget else 0
             retry = False
             code = "provider_error"
+            self.last_error = None
             status = "failed"
             try:
                 client = self._connect()
+                if fallback_reason and not self._fallback:
+                    raise GeminiError("Fallback configuration unavailable.")
+                model = self._fallback if fallback_reason else self._model
+                if budget and not budget.remaining:
+                    raise LimitReached("Request limit reached.")
                 if scope:
                     scope.before_request()
                 response = client.models.generate_content(
-                    model=self._model,
+                    model=model,
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
@@ -183,10 +222,17 @@ class GeminiClient:
                         ),
                     ),
                 )
+                usage = getattr(response, "usage_metadata", None)
+                if usage:
+                    for label, field in (("Input", "prompt_token_count"),
+                                         ("Output", "candidates_token_count"),
+                                         ("Total", "total_token_count")):
+                        value = getattr(usage, field, None)
+                        if type(value) is int and value >= 0:
+                            self.reported_tokens[label] = self.reported_tokens.get(label, 0) + value
                 text = self._read_text(response)
-                usage = response.usage_metadata
                 self.last_stats = GenerationStats(
-                    self._model,
+                    model,
                     round((time.monotonic() - started) * 1000),
                     usage.prompt_token_count if usage else None,
                     usage.candidates_token_count if usage else None,
@@ -195,6 +241,9 @@ class GeminiClient:
                 self.last_error = None
                 status = "success"
                 return text
+            except LimitReached:
+                self.last_error = "limit"
+                raise
             except errors.APIError as exc:
                 message, code = _api_failure(exc)
                 retry = code == "temporary"
@@ -221,17 +270,36 @@ class GeminiClient:
             except (ValueError, RuntimeError, KeyError, TypeError):
                 message = "Check Gemini configuration and SDK response format."
             finally:
+                if status == "failed" and not self.last_error:
+                    self.last_error = "temporary" if retry else code
+                # Only record transport charges, including unsuccessful HTTP responses.
+                if budget and budget.used > before:
+                    self.attempt_log.append(ProviderAttempt(
+                        model, self.last_error or status, fallback_reason,
+                    ))
                 logger.info(
                     "Gemini model=%s attempt=%d status=%s elapsed_ms=%d",
-                    self._model or "unset", attempt, status,
+                    model or "unset", attempt, status,
                     round((time.monotonic() - started) * 1000),
                 )
-            if not retry or attempt == attempts:
-                self.last_error = self.last_error or ("temporary" if retry else code)
+            eligible = (
+                retry and schema is not None and self._fallback and not fallback_reason
+                and self._attempts > 1 and not (scope and scope.single)
+                and self.last_error in {
+                    "temporary_http_500", "temporary_http_502",
+                    "temporary_http_503", "temporary_http_504",
+                }
+            )
+            if recovery is not None and scope and eligible:
+                recovery._pending = self.last_error
+            if not retry or attempt == attempts or fallback_reason:
+                exhausted = recovery is not None and (fallback_reason or not self.request_available)
                 raise GeminiError(
                     message, code="temporary" if retry else code,
-                    attempt_limit=self._attempts,
+                    attempt_limit=1 if exhausted else self._attempts,
                 )
+            if eligible:
+                fallback_reason = self.last_error
             time.sleep(2 ** (attempt - 1))
         raise AssertionError("Invalid attempt budget")
 

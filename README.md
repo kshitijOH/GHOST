@@ -17,8 +17,13 @@ step, recover from routine failures and let the user control external actions.
 
 Day 1, Phase 3 is complete. In Step 8, the compiled LangGraph workflow
 ran a live Gemini-generated plan with six calculator operations and one
-Gemini summary. The Phase 3 suite passed 283 tests. The Streamlit preview remains static.
-The dashboard cannot submit or execute tasks. Full-page research,
+Gemini summary. The Phase 3 suite passed 283 tests. The [Phase 5 dashboard](docs/PHASE5.md)
+supports multiline assignments and automatic or manual employee selection
+when Gemini configuration is present. **Run assignment** may use provider
+quota. **Run local engine check** remains offline.
+The dashboard shows the validated plan, completed-task count, verification
+outcomes and cited findings when available. Verified Excel, Word and PDF files can be downloaded
+from the current assignment. Full-page research,
 other integrations, persistence and deployment remain planned.
 
 Day 1, Phase 4, Step 1B is complete. The standalone Tavily client returned
@@ -289,7 +294,7 @@ Only send approved, non-sensitive text. Close the client when finished.
 
 Use `registry.discover()` for metadata and `registry.catalogue()` for the
 planner. The registry runs individual calls synchronously. External writes
-remain disabled. The dashboard has no execution or human review controls.
+remain disabled. The dashboard supports one-time approval or rejection of paused assignments.
 
 ## Task planning
 
@@ -341,11 +346,13 @@ pytest suite uses mocks for Gemini and never requires a key.
 
 On 16 December 2026, `gemini-3.5-flash-lite` returned a two-sentence
 introduction in 2,433 ms using 26 input and 40 output tokens. This records
-one observation. The client always uses the configured model.
+one observation. Planning and research extraction can use an optional configured
+`GEMINI_FALLBACK_MODEL` after eligible temporary failures. See the
+[Phase 5 tracker](docs/PHASE5.md) for limits and acceptance results.
 
 ## Planned features and roadmap
 
-- **P0 remaining** — Connect the dashboard, deepen source verification,
+- **P0 remaining** — Deepen source verification,
   and deploy with authentication
   and quotas after explicit approval.
 - **P1** — Add persistent memory, task history,
@@ -355,7 +362,7 @@ one observation. The client always uses the configured model.
 
 ## Technology stack and architecture
 
-Python 3.12 is the target runtime. Streamlit will pass objectives to a
+Python 3.12 is the target runtime. Streamlit passes objectives to a
 LangGraph workflow. Pydantic validates structured Gemini plans.
 Research uses Tavily. Excel uses openpyxl. Word and PDF generation use python-docx and ReportLab. Supabase will store user-scoped history. GitHub Actions will
 run checks and schedules, with Streamlit Community Cloud hosting the UI.

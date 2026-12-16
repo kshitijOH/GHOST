@@ -8,7 +8,7 @@ from tavily import TavilyClient
 from tavily.errors import TimeoutError as TavilyTimeout
 
 from ghost.config import load_settings
-from ghost.core.budget import RequestBudget, active_scope
+from ghost.core.budget import LimitReached, RequestBudget, active_scope
 
 
 class SearchError(RuntimeError):
@@ -68,7 +68,7 @@ class _Session(requests.Session):
         if not scope or scope.budget is not self.budget:
             self.budget.charge()
         response = super().send(request, **kwargs)
-        status = response.status_code
+        status = self.http_status = response.status_code
         if status != 200:
             codes = {
                 401: "authentication", 403: "forbidden", 429: "rate_limit",
@@ -90,6 +90,7 @@ class TavilySearchClient:
                  outbound_budget: RequestBudget | None = None):
         if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
             raise ValueError("Choose one to three attempts.")
+        self.last_status: str | None = None
         self._attempts = max_attempts
         self.budget = outbound_budget or RequestBudget(10)
 
@@ -102,11 +103,13 @@ class TavilySearchClient:
         params = _Query(query=query, max_results=max_results)
         key = load_settings().tavily_api_key
         if not key or not key.get_secret_value().strip():
+            self.last_status = "missing_key"
             raise SearchError("missing_key")
         with _Session(self.budget) as session:
             sdk = TavilyClient(api_key=key.get_secret_value(), session=session)
             for attempt in range(self._attempts):
                 try:
+                    session.http_status = None
                     body = sdk.search(
                         query=params.query, max_results=params.max_results,
                         search_depth="basic", auto_parameters=False, timeout=15,
@@ -118,7 +121,12 @@ class TavilySearchClient:
                         raise SearchError("malformed")
                     if not rows:
                         raise SearchError("empty")
-                    return [SearchResult.model_validate(row) for row in rows]
+                    results = [SearchResult.model_validate(row) for row in rows]
+                    self.last_status = "success"
+                    return results
+                except LimitReached:
+                    self.last_status = "limit"
+                    raise
                 except SearchError as error:
                     code = error.code
                 except (TavilyTimeout, requests.Timeout):
@@ -131,6 +139,7 @@ class TavilySearchClient:
                     code = "malformed"
                 except requests.RequestException:
                     code = "transport"
+                self.last_status = "temporary_http_503" if session.http_status == 503 else code
                 if (active_scope.get() or code not in {"timeout", "network", "service"}
                         or attempt + 1 == self._attempts or not self.budget.remaining):
                     raise SearchError(code)

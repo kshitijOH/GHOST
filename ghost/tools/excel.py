@@ -193,8 +193,8 @@ def write(data: ExcelRequest, task_id: UUID, authorised: Permissions) -> ExcelAr
     if not isinstance(task_id, UUID):
         raise ValueError("Invalid task ID.")
     payload = render(data, authorised)
-    save(OUTPUT_DIR, task_id, data.filename, payload, lambda raw: verify(data, raw))
-    return ExcelArtifact(task_id=task_id, filename=data.filename,
+    digest = save(OUTPUT_DIR, task_id, data.filename, payload, lambda raw: verify(data, raw))
+    return ExcelArtifact(task_id=task_id, filename=data.filename, sha256=digest,
                          relative_path=f"outputs/{task_id.hex}/{data.filename}",
                          size_bytes=len(payload), worksheet_count=len(data.tables()))
 

@@ -334,6 +334,7 @@ class GhostWorkflow:
         self, objective: str | UserObjective, *, plan: ExecutionPlan | None = None,
         execution_id: UUID | None = None, employee_id: str | None = None,
         on_event: Callable[[ExecutionEvent], None] | None = None,
+        on_plan: Callable[[ExecutionPlan], None] | None = None,
     ) -> WorkflowResult:
         if employee_id is not None and employee_id != "auto":
             employee(employee_id)
@@ -351,7 +352,7 @@ class GhostWorkflow:
         )
         return self._stream(
             key, {"execution_id": str(key), "iterations": 0, "source": "none"},
-            _Session(objective, plan, executor, budget, employee_id), on_event,
+            _Session(objective, plan, executor, budget, employee_id), on_event, on_plan,
         )
 
     def resume(
@@ -371,6 +372,7 @@ class GhostWorkflow:
     def _stream(
         self, key: UUID, initial: _Frame | Command, session: _Session,
         on_event: Callable[[ExecutionEvent], None] | None,
+        on_plan: Callable[[ExecutionPlan], None] | None = None,
     ) -> WorkflowResult:
         config = {
             "configurable": {"thread_id": str(key)},
@@ -387,6 +389,15 @@ class GhostWorkflow:
                     on_event = None
             elif mode == "updates":
                 session.nodes.extend(chunk.keys())
+                update = chunk.get("validate_plan")
+                if on_plan and update and update.get("route") == "execute_task":
+                    # Parse a separate snapshot so observers cannot edit the active plan.
+                    try:
+                        plan = AgentState.model_validate_json(update["agent"]).plan
+                        if plan is not None:
+                            on_plan(plan)
+                    except Exception:
+                        on_plan = None
         snapshot = self._graph.get_state(config)
         frame = snapshot.values
         state = (

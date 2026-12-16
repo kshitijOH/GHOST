@@ -172,6 +172,15 @@ FailureReason = Literal[
 ]
 
 
+ResearchRejection = Literal[
+    "malformed_json", "extraction_schema_mismatch", "invalid_source_url",
+    "unexpected_source_id", "duplicate_source", "duplicate_snippet", "unsafe_source",
+    "irrelevant_source", "source_validation_failed", "unknown_citation",
+    "duplicate_citation", "quote_not_in_source", "irrelevant_quote", "unsafe_quote",
+    "answer_span_mismatch", "missing_answer", "report_validation_failed",
+]
+
+
 class ToolResult(Record):
     invocation_id: UUID
     success: bool = Field(strict=True)
@@ -179,6 +188,7 @@ class ToolResult(Record):
     finished_at: Timestamp = Field(default_factory=utc_now)
     duration_ms: Count | None = None
     error: ToolError | None = None
+    research_rejection: ResearchRejection | None = None
     client_attempt_limit: int | None = Field(default=None, strict=True, ge=1, le=3)
 
     @model_validator(mode="after")
@@ -282,6 +292,7 @@ class Artifact(Record):
         Text, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,119}\.(xlsx|docx|pdf)$")
     ]
     size_bytes: Count
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", repr=False)
     created_at: Timestamp = Field(default_factory=utc_now)
 
 

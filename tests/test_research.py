@@ -1,7 +1,7 @@
 """Offline research tests with mocked Tavily HTTP and Gemini SDK responses."""
 
 import json
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import requests
@@ -379,3 +379,83 @@ def test_research_export_dependencies(providers, monkeypatch, case):
         else:
             assert not result.state.artifacts and not list(Path(root).iterdir())
             assert all(task.status == "blocked" for task in result.state.plan.tasks[-3:])
+
+
+@pytest.mark.parametrize("raw,detail", [
+    ("{", "malformed_json"),
+    (json.dumps({"findings": [{"source_id": "S1", "answer": "300"}]}),
+     "extraction_schema_mismatch"),
+    (json.dumps({"findings": [finding(7, A)]}), "unknown_citation"),
+    (json.dumps({"findings": [finding(1, A)] * 2}), "duplicate_citation"),
+    (json.dumps({"findings": [finding(2, A)]}), "quote_not_in_source"),
+    (json.dumps({"findings": [finding(1, "300")]}), "irrelevant_quote"),
+    (json.dumps({"findings": [finding(1, A, "30")]}), "answer_span_mismatch"),
+    (json.dumps({"findings": [finding(1, A, "a")]}), "missing_answer"),
+])
+def test_research_rejection_detail(providers, raw, detail, caplog):
+    from uuid import uuid4
+
+    sdk, _ = providers
+    sdk.return_value = types.GenerateContentResponse(candidates=[
+        dict(content=dict(parts=[dict(text=raw)]), finish_reason="STOP")
+    ])
+    registry = build_registry(llm_client.GeminiClient(), search=TavilySearchClient())
+    outcome = registry.invoke("web_research", {"query": QUERY}, execution_id=uuid4(),
+                              task_id=uuid4())
+    assert outcome.result.research_rejection == detail
+    assert not outcome.result.success and outcome.output is None
+    assert A not in caplog.text + outcome.result.model_dump_json()
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("valid", "completed"), ("missing", "inconclusive"),
+    ("one_host", "inconclusive"), ("conflict", "inconclusive"),
+    ("wrong_source", "failed"),
+])
+def test_offline_research_after_503(providers, monkeypatch, mode, expected):
+    """Synthetic counterexamples. No Step 6C provider payload was retained."""
+    from google.genai import errors
+    from ghost import dashboard_views
+    from ghost.core.models import ExecutionPlan, Task
+
+    sdk, http = providers
+    query = "capital city of Australia"
+    first = "The capital city of Australia is Canberra."
+    city = "Sydney" if mode == "conflict" else "Canberra"
+    second = f"{city} is the capital city of Australia."
+    http.return_value._content = json.dumps({"results": [
+        row("a", first).model_dump(), row("b", second).model_dump(),
+    ]}).encode()
+    findings = [finding(1, first, "Canberra"), finding(2, second, city)]
+    if mode == "missing":
+        findings = []
+    elif mode == "one_host":
+        findings = findings[:1]
+    elif mode == "wrong_source":
+        findings[1]["quote"] = first
+    sdk.side_effect = [errors.APIError(503, {}), response({"findings": findings})]
+    task = Task(capability="web_research", description="Research", arguments={"query": query},
+                requires_approval=False, expected_output="Quotes", completion_criteria="Compare")
+    registry = build_registry(llm_client.GeminiClient(), search=TavilySearchClient())
+    graph = GhostWorkflow(registry, policy=ExecutionPolicy(max_api_requests=4))
+    result = graph.run(query, plan=ExecutionPlan(tasks=[task]), employee_id="executive_assistant")
+    assert result.status == expected
+    assert result.api_requests == 3 and sdk.call_count == 2 and http.call_count == 1
+    assert sdk.call_args_list[0].kwargs["contents"] == sdk.call_args_list[1].kwargs["contents"]
+    assert result.state.recovery_counts[task.id] == 1
+    outcome = result.summary.results[task.id]
+    if mode == "wrong_source":
+        assert outcome.result.error == "invalid_evidence"
+        assert result.state.tool_results[-1].research_rejection == "quote_not_in_source"
+        assert result.state.verifications[-1].reason == "invalid_evidence"
+        assert outcome.output is None and not result.state.artifacts
+        ui = MagicMock()
+        monkeypatch.setattr(dashboard_views, "st", ui)
+        dashboard_views.render_execution(result)
+        ui.text.assert_any_call("Research rejection: quote not in source")
+        assert first not in str(ui.mock_calls)
+    elif expected == "inconclusive":
+        assert outcome.output.status == ("conflicting" if mode == "conflict" else "insufficient")
+        assert result.state.verifications[-1].reason == "semantic_review"
+    else:
+        assert outcome.output.status == "corroborated" and result.state.verifications[-1].passed

@@ -17,6 +17,7 @@ from ghost.core.models import (
     ApprovalDecision,
     ApprovalStatus,
     Record,
+    ResearchRejection,
     TaskStatus,
     Text,
     ToolInvocation,
@@ -116,7 +117,9 @@ def resolve_reference(source: ToolSpec, output: Record, target: str,
 class ResearchValidationError(ValueError):
     """A local failure code only. Never expose provider output in errors."""
 
-    def __init__(self, code: Literal["invalid_extraction", "invalid_evidence"]):
+    def __init__(self, code: Literal["invalid_extraction", "invalid_evidence"],
+                 detail: ResearchRejection | None = None):
+        self.detail = detail
         self.code = code
         super().__init__(code)
 
@@ -145,6 +148,14 @@ class ToolRegistry:
         with self._lock:
             self._pending[call.id] = challenge
         return challenge
+
+    def pending_review(self, request_id: UUID) -> ApprovalChallenge | None:
+        """Inspect a frozen proposal without consuming or authorising it."""
+        with self._lock:
+            proposal = self._pending.get(request_id)
+            if proposal:
+                return ApprovalChallenge(proposal.invocation.model_copy(), proposal.arguments_json)
+            return None
 
     def discard_review(self, challenge: ApprovalChallenge) -> None:
         with self._lock:
@@ -227,11 +238,11 @@ class ToolRegistry:
 
         def finish(
             error: str | None = None, output: Record | None = None,
-            attempt_limit: int | None = None,
+            attempt_limit: int | None = None, research_rejection: ResearchRejection | None = None,
         ) -> Outcome:
             result = ToolResult(
                 invocation_id=call.id, success=error is None, error=error,
-                client_attempt_limit=attempt_limit,
+                client_attempt_limit=attempt_limit, research_rejection=research_rejection,
                 duration_ms=round((time.monotonic() - start) * 1000),
                 output_ref=uuid4() if output is not None else None,
             )
@@ -268,7 +279,7 @@ class ToolRegistry:
         except LimitReached:
             return finish("limit")
         except ResearchValidationError as exc:
-            return finish(exc.code)
+            return finish(exc.code, research_rejection=exc.detail)
         except SearchError as exc:
             code = {
                 "authentication": "authentication", "missing_key": "authentication",

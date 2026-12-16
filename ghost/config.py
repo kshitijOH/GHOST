@@ -20,6 +20,7 @@ class Settings:
     tavily_api_key: "SecretStr | None"
     supabase_url: "SecretStr | None"
     supabase_key: "SecretStr | None"
+    gemini_fallback_model: str | None = None
 
 
 def load_settings() -> Settings:
@@ -45,6 +46,7 @@ def load_settings() -> Settings:
     return Settings(
         gemini_api_key=secret("GEMINI_API_KEY"),
         gemini_model=value("GEMINI_MODEL"),
+        gemini_fallback_model=value("GEMINI_FALLBACK_MODEL"),
         tavily_api_key=secret("TAVILY_API_KEY"),
         supabase_url=secret("SUPABASE_URL"),
         supabase_key=secret("SUPABASE_KEY"),

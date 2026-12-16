@@ -2,12 +2,16 @@
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
-from ghost.core.llm_client import GeminiClient
+from ghost.core.budget import LimitReached
+from ghost.core.llm_client import GeminiClient, StructuredRecovery
 from ghost.core.models import Record, Text
 from ghost.core.tavily_client import SearchResult, TavilySearchClient
 from ghost.tools.registry import ResearchValidationError, ToolRegistry, ToolSpec
@@ -70,13 +74,25 @@ def assessment_details(
     index = {}
     paths, snippets = set(), set()
     for i, source in enumerate(sources, 1):
-        path = identity(source.url)
+        try:
+            path = identity(source.url)
+        except ValueError:
+            raise ResearchValidationError("invalid_evidence", "invalid_source_url") from None
         snippet = " ".join(source.evidence.casefold().split())
-        if (source.id != f"S{i}" or path in paths or snippet in snippets
-                or UNSAFE.search(source.evidence) or UNSAFE.search(source.title)
-                or not relevant(query, snippet)):
-            raise ValueError("Invalid source")
-        SearchResult(title=source.title, url=source.url, content=snippet, score=source.score)
+        if source.id != f"S{i}":
+            raise ResearchValidationError("invalid_evidence", "unexpected_source_id")
+        if path in paths:
+            raise ResearchValidationError("invalid_evidence", "duplicate_source")
+        if snippet in snippets:
+            raise ResearchValidationError("invalid_evidence", "duplicate_snippet")
+        if UNSAFE.search(source.evidence) or UNSAFE.search(source.title):
+            raise ResearchValidationError("invalid_evidence", "unsafe_source")
+        if not relevant(query, snippet):
+            raise ResearchValidationError("invalid_evidence", "irrelevant_source")
+        try:
+            SearchResult(title=source.title, url=source.url, content=snippet, score=source.score)
+        except ValidationError:
+            raise ResearchValidationError("invalid_evidence", "source_validation_failed") from None
         index[source.id] = source
         paths.add(path)
         snippets.add(snippet)
@@ -84,10 +100,18 @@ def assessment_details(
     hosts, answers, cited = set(), set(), set()
     for item in findings:
         source = index.get(item.source_id)
-        if (not source or item.source_id in cited or item.quote not in source.evidence
-                or not relevant(query, item.quote) or UNSAFE.search(item.quote)
-                or not re.search(r"(?<!\w)" + re.escape(item.answer) + r"(?!\w)", item.quote)):
-            raise ValueError("Unsupported citation")
+        if not source:
+            raise ResearchValidationError("invalid_evidence", "unknown_citation")
+        if item.source_id in cited:
+            raise ResearchValidationError("invalid_evidence", "duplicate_citation")
+        if item.quote not in source.evidence:
+            raise ResearchValidationError("invalid_evidence", "quote_not_in_source")
+        if not relevant(query, item.quote):
+            raise ResearchValidationError("invalid_evidence", "irrelevant_quote")
+        if UNSAFE.search(item.quote):
+            raise ResearchValidationError("invalid_evidence", "unsafe_quote")
+        if not re.search(r"(?<!\w)" + re.escape(item.answer) + r"(?!\w)", item.quote):
+            raise ResearchValidationError("invalid_evidence", "answer_span_mismatch")
         cited.add(item.source_id)
         hosts.add(identity(source.url)[0])
         answer = item.answer.casefold().strip(" .,")
@@ -98,7 +122,7 @@ def assessment_details(
             claim = item.quote.casefold()
         negated = bool(re.search(r"\b(no|not|never|cannot)\b|n['’]t\b", claim))
         if not any(c.isalnum() for c in answer) or answer in {"is", "the", "a", "an"}:
-            raise ValueError("Missing answer")
+            raise ResearchValidationError("invalid_evidence", "missing_answer")
         answers.add((answer, negated))
     if len(answers) > 1:
         reason = ("different_answer_spans" if len({a for a, _ in answers}) > 1
@@ -164,26 +188,60 @@ spans across sources where possible (e.g. just the number for quantities).
 Skip unrelated or ambiguous evidence. Return empty findings if unsupported."""
 
 
+@dataclass(repr=False)
+class _Extraction:
+    query: str | None = None
+    sources: list[Source] = field(default_factory=list)
+    recovery: StructuredRecovery = field(default_factory=StructuredRecovery)
+
+
+_extraction: ContextVar[_Extraction | None] = ContextVar("research_extraction", default=None)
+
+
+@contextmanager
+def research_attempts():
+    """Share filtered evidence only within a single synchronous task."""
+    token = _extraction.set(_Extraction())
+    try:
+        yield
+    finally:
+        _extraction.reset(token)
+
+
 def register_research(registry: ToolRegistry, search: TavilySearchClient,
                       client: GeminiClient) -> None:
     def research(inputs: ResearchQuery) -> ResearchReport:
-        sources = collect(inputs.query, search.search(inputs.query))
+        extraction = _extraction.get() or _Extraction()
+        if not client.request_available:
+            raise LimitReached("Gemini request limit reached.")
+        if extraction.query is None:
+            extraction.sources = collect(inputs.query, search.search(inputs.query))
+            extraction.query = inputs.query
+        elif extraction.query != inputs.query:
+            raise ResearchValidationError("invalid_evidence")
+        sources = extraction.sources
         findings = []
         if sources:
             prompt = json.dumps({"query": inputs.query, "snippets": {
                 s.id: s.evidence for s in sources
             }})
-            raw = client.generate_json(prompt, INSTRUCTIONS, Selection.model_json_schema())
+            raw = client.generate_json(
+                prompt, INSTRUCTIONS, Selection.model_json_schema(), recovery=extraction.recovery,
+            )
             try:
                 findings = Selection.model_validate_json(raw).findings
-            except ValueError:
-                raise ResearchValidationError("invalid_extraction") from None
+            except ValidationError as exc:
+                kind = exc.errors(include_input=False, include_context=False)[0]["type"]
+                detail = "malformed_json" if kind == "json_invalid" else "extraction_schema_mismatch"
+                raise ResearchValidationError("invalid_extraction", detail) from None
         try:
             status = assess(inputs.query, sources, findings)
             return ResearchReport(query=inputs.query, sources=sources,
                                   findings=findings, status=status)
+        except ResearchValidationError:
+            raise
         except ValueError:
-            raise ResearchValidationError("invalid_evidence") from None
+            raise ResearchValidationError("invalid_evidence", "report_validation_failed") from None
 
     registry.register(ToolSpec(
         name="web_research", category="research", input_schema=ResearchQuery,

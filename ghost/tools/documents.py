@@ -152,11 +152,11 @@ def register_documents(registry: ToolRegistry) -> None:
                 nonlocal pages
                 pages = module.verify(data, raw)
 
-            save(OUTPUT_DIR, task_id, data.filename, payload, inspect)
+            digest = save(OUTPUT_DIR, task_id, data.filename, payload, inspect)
             return DocumentArtifact(
                 task_id=task_id, filename=data.filename, file_type=extension,
                 relative_path=f"outputs/{task_id.hex}/{data.filename}",
-                size_bytes=len(payload), page_count=pages,
+                size_bytes=len(payload), page_count=pages, sha256=digest,
             )
         return generate
 

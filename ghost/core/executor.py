@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import Lock
@@ -22,7 +23,7 @@ from ghost.core.models import (
 from ghost.core.recovery import RecoveryPolicy
 from ghost.core.state import AgentState
 from ghost.core.verifier import ResultVerifier
-from ghost.tools.research import ResearchReport, identity
+from ghost.tools.research import ResearchReport, identity, research_attempts
 from ghost.tools.registry import ApprovalChallenge, Outcome, ToolRegistry, resolve_reference
 
 logger = logging.getLogger(__name__)
@@ -352,7 +353,8 @@ class TaskExecutor:
                     )
                 self._transition(run, task, TaskStatus.BLOCKED, error="limit")
             else:
-                self._step(run, task)
+                with research_attempts() if task.capability == "web_research" else nullcontext():
+                    self._step(run, task)
                 if run.challenge:
                     with self._lock:
                         self._paused[run.state.execution_id] = run

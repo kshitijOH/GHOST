@@ -4,7 +4,7 @@ The static UI and environment reader are implemented. The standalone
 `ghost.core.llm_client.GeminiClient` has completed one live text generation
 through the Gemini Developer API. The workflow supports an injected Gemini
 planner. The [Step 8 live validation](PHASE3.md) exercised Gemini
-planning, six verified calculations and a Gemini summary through LangGraph. The dashboard is not connected yet.
+planning, six verified calculations and a Gemini summary through LangGraph. The [Phase 5 session bridge](PHASE5.md) connects Streamlit to the same workflow for user assignments and a separate offline calculator check.
 
 ## Gemini client
 
