@@ -5,6 +5,8 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 from ghost import config
+from ghost.core.models import UserObjective
+from tests.auth_support import OfflineAuth, sign_in
 
 
 def test_preview_without_credentials(monkeypatch, tmp_path):
@@ -40,8 +42,10 @@ def configured_preview(monkeypatch, tmp_path):
     tavily = Mock(side_effect=AssertionError("Unexpected HTTP request"))
     monkeypatch.setattr(llm_client.genai, "Client", gemini)
     monkeypatch.setattr(requests.Session, "send", tavily)
+    if not hasattr(monkeypatch, "offline_auth"):
+        monkeypatch.offline_auth = OfflineAuth(monkeypatch)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
-    return app.run(timeout=10), gemini, tavily
+    return sign_in(app.run(timeout=10)), gemini, tavily
 
 
 def test_session_check_runs_once_on_click(monkeypatch, tmp_path):
@@ -352,7 +356,8 @@ def test_research_citations_and_inconclusive_view(monkeypatch, tmp_path):
                                    available=True, input_schema=ResearchQuery, output_schema=ResearchReport,
                                    requires_approval=False, side_effect="local"), Mock(return_value=report))
         session.assignment = GhostWorkflow(registry).run(
-            query, plan=ExecutionPlan(tasks=(task,)), employee_id="research_analyst")
+            UserObjective(text=query, user_id=session._actor),
+            plan=ExecutionPlan(tasks=(task,)), employee_id="research_analyst")
         app.run()
         body = visible(app)
         assert not app.exception and "private-snippet" not in body and "discard" not in body

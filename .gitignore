@@ -29,3 +29,6 @@ outputs/
 # Local databases
 *.db
 *.sqlite3
+
+# Local database certificates and private acceptance manifests
+.secrets/

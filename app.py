@@ -3,7 +3,9 @@
 import streamlit as st
 
 from ghost.agents.employees import EMPLOYEES, select_employee
-from ghost.dashboard import OBJECTIVE_LIMIT, DashboardSession
+from ghost.history_views import render_history
+from ghost.auth_views import logout, require_session
+from ghost.dashboard import OBJECTIVE_LIMIT
 from ghost.dashboard_views import (
     LivePlan, render_approval, render_downloads, render_execution, render_usage,
 )
@@ -11,9 +13,11 @@ from ghost.dashboard_views import (
 st.title("GHOST — Autonomous Digital Employee")
 st.subheader("From a high-level objective to verified work.")
 
-if "ghost_session" not in st.session_state:
-    st.session_state.ghost_session = DashboardSession()
-session = st.session_state.ghost_session
+session = require_session()
+
+# Publish the opaque request reference before enabling the submit callback.
+if session.request_ref and st.query_params.get_all("request") != [session.request_ref]:
+    st.query_params["request"] = session.request_ref
 
 if not session.configured:
     st.info(
@@ -24,7 +28,7 @@ if not session.configured:
 else:
     st.info(
         "The engine is connected. Run the built-in calculator example once "
-        "in this session. This check makes no external requests."
+        "in this session. The calculation uses no Gemini or Tavily requests."
     )
     st.button(
         "Run local engine check",
@@ -78,7 +82,14 @@ else:
         if not tools:
             st.warning("No tools are configured for this employee.")
 
+    history_notice = (
+        "The server also attempts to save execution counts, verification references "
+        "and verified file metadata. "
+        if session.history_enabled else "Execution results stay in this session. "
+    )
     st.caption(
+        "Run assignment saves the assignment ID and selected employee to your "
+        f"Supabase account. {history_notice}"
         "Running an assignment sends your objective to Gemini and may use Tavily "
         "for web research. Use non-sensitive information only."
     )
@@ -97,6 +108,10 @@ else:
             st.warning("The assignment did not complete in full.")
         render_execution(session.assignment)
         render_downloads(session)
-    if session.can_reset:
-        st.button("New assignment", on_click=clear_assignment, args=(session.submission_id,))
     render_usage(session)
+
+render_history(session)
+
+st.button("Sign out", key="logout", on_click=logout)
+if session.configured and session.can_reset:
+    st.button("New assignment", on_click=clear_assignment, args=(session.submission_id,))

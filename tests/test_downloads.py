@@ -152,3 +152,13 @@ def test_unsafe_paths_and_legacy_records(exports):
                    {"relative_path": "outputs/../other.xlsx"}, {"sha256": None}):
         with pytest.raises(ValueError):
             read_verified(item.model_copy(update=change))
+
+
+def test_logout_revokes_deferred_download(exports):
+    app, session, controls, _ = exports
+    fetch, _ = next(iter(controls.values()))
+    assert fetch()
+    app.button(key="logout").click().run()
+    assert not app.exception and not app.get("download_button")
+    with pytest.raises(ValueError, match="Download unavailable"):
+        fetch()

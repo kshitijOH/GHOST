@@ -21,6 +21,8 @@ class Settings:
     supabase_url: "SecretStr | None"
     supabase_key: "SecretStr | None"
     gemini_fallback_model: str | None = None
+    ghost_writer_host: str | None = None
+    ghost_writer_password: "SecretStr | None" = None
 
 
 def load_settings() -> Settings:
@@ -48,6 +50,8 @@ def load_settings() -> Settings:
         gemini_model=value("GEMINI_MODEL"),
         gemini_fallback_model=value("GEMINI_FALLBACK_MODEL"),
         tavily_api_key=secret("TAVILY_API_KEY"),
+        ghost_writer_host=value("GHOST_WRITER_HOST"),
+        ghost_writer_password=secret("GHOST_WRITER_PASSWORD"),
         supabase_url=secret("SUPABASE_URL"),
         supabase_key=secret("SUPABASE_KEY"),
     )

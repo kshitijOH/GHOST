@@ -1,0 +1,30 @@
+-- Only after separate operator approval. Generated with two exact random test IDs.
+-- Never use as a general history deletion mechanism.
+begin;
+set local search_path = pg_catalog;
+set local lock_timeout = '3s';
+do $cleanup$
+declare
+    runs uuid[] := array['RUN_A'::uuid,'RUN_B'::uuid];
+    emails text[] := array['ghost-test-a@example.com','ghost-test-b@example.com'];
+    owner_uuid uuid;
+begin
+    if current_user <> 'postgres' or runs[1]=runs[2] then raise exception 'Wrong context'; end if;
+    for i in 1..2 loop
+        select id into strict owner_uuid from auth.users where email=emails[i];
+        delete from public.ghost_assignments where execution_id=runs[i]
+            and owner_id=owner_uuid and employee_id='data_analyst';
+    end loop;
+    if exists (select from public.ghost_assignments where execution_id=any(runs))
+       or exists (select from public.ghost_outcomes where execution_id=any(runs))
+       or exists (select from public.ghost_verifications where execution_id=any(runs))
+       or exists (select from public.ghost_artifacts where execution_id=any(runs))
+    then raise exception 'Fixture cleanup incomplete'; end if;
+end;
+$cleanup$;
+commit;
+select not exists (select from public.ghost_assignments where execution_id in ('RUN_A','RUN_B'))
+   and not exists (select from public.ghost_outcomes where execution_id in ('RUN_A','RUN_B'))
+   and not exists (select from public.ghost_verifications where execution_id in ('RUN_A','RUN_B'))
+   and not exists (select from public.ghost_artifacts where execution_id in ('RUN_A','RUN_B'))
+   as fixtures_absent;

@@ -14,6 +14,7 @@ from ghost.core import executor, llm_client
 from ghost.dashboard import DashboardSession
 from ghost.tools import documents, excel
 from scripts.check_phase4 import OBJECTIVE, inspect
+from tests.auth_support import OfflineAuth
 from tests.test_research import finding, proposed_search, response, row
 
 PRIMARY = "gemini-offline-primary"
@@ -75,7 +76,7 @@ def offline(monkeypatch, tmp_path):
             return item
 
         generate.side_effect = transport
-        session = DashboardSession()
+        session = DashboardSession(OfflineAuth(monkeypatch).login())
         for _ in range(consumed):
             session._gemini.charge()
         session.submit(session.submission_id, OBJECTIVE, "auto")

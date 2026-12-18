@@ -13,6 +13,7 @@ from ghost.core.models import (
 )
 from ghost.core.workflow import WorkflowResult
 from ghost.dashboard import DashboardSession
+from ghost.memory.storage import MIME_TYPES, PRIVATE_MAX_BYTES
 from ghost.tools.builtin import CalculationResult, TextResult
 from ghost.tools.research import ResearchReport
 
@@ -156,13 +157,6 @@ def render_execution(result: WorkflowResult) -> None:
                 st.text(f"Evidence: {outcome.output.status} · unverified")
 
 
-MIME_TYPES = {
-    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "pdf": "application/pdf",
-}
-
-
 def render_downloads(session: DashboardSession) -> None:
     result = session.assignment
     if not result or not result.state or not result.state.artifacts:
@@ -182,6 +176,24 @@ def render_downloads(session: DashboardSession) -> None:
                 f"Download {item.file_type.upper()}", data=fetch, file_name=item.filename,
                 mime=MIME_TYPES[item.file_type], key=f"download_{item.id}", on_click="ignore",
             )
+
+            if session.storage_enabled and session.recorded_id == result.execution_id:
+                if item.size_bytes > PRIVATE_MAX_BYTES:
+                    st.caption("Above the 4 MiB private storage limit. Use the local download.")
+                    continue
+                if item.id in session.saved:
+                    st.caption("Private copy verified after upload.")
+                    continue
+                attempts = session.save_attempts.get(item.id, 0)
+                if attempts:
+                    st.warning("Private copy unconfirmed. Keep your local download.")
+                if not session.transfers_remaining:
+                    st.warning("Session transfer limit reached. Keep your local download.")
+                elif attempts < 2:
+                    st.caption("Save this file to your private Supabase history.")
+                    st.button("Retry private save" if attempts else "Save private copy",
+                              key=f"save_{item.id}", on_click=session.save_copy,
+                              args=(result.execution_id, item.id))
 
 
 PROVIDER_MESSAGES = {
