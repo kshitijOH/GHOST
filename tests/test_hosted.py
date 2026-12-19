@@ -223,3 +223,37 @@ def test_denial_stops_both_transports(cloud, monkeypatch):
     assert [c.args for c in blocked.call_args_list] == [(claim, "gemini"), (claim, "tavily")]
     send.assert_not_called()
     assert session._gemini.used == session._tavily.used == 0
+
+
+@pytest.mark.parametrize("option,unsafe", [
+    ("server.enableStaticServing", True),
+    ("server.enableXsrfProtection", False),
+    ("server.enableCORS", False),
+])
+def test_cloud_server_gate_diagnostics(cloud, monkeypatch, caplog, option, unsafe):
+    import streamlit as st
+
+    original = st.get_option
+    monkeypatch.setattr(st, "get_option", lambda key: unsafe if key == option else original(key))
+    app = AppTest.from_file(str(ROOT / "cloud.py")).run(timeout=10)
+    assert not app.exception and not app.button
+    assert option not in app.error[0].value
+    assert f"GHOST startup blocked | {option}:expected_{not unsafe}" in caplog.text
+
+
+def test_cloud_settings_diagnostics_are_redacted(cloud, monkeypatch, caplog):
+    import streamlit as st
+
+    monkeypatch.setenv("GHOST_ALLOWED_USER_IDS", f"{cloud[1]},private-marker")
+    monkeypatch.setenv("GHOST_HISTORY_ENABLED", "private-marker")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "private-marker")
+    monkeypatch.delenv("GHOST_SUPABASE_CA_PEM")
+    monkeypatch.delenv("GHOST_WRITER_HOST")
+    monkeypatch.setattr(st, "secrets", {"GHOST_SUPABASE_CA_PEM": "private-marker"})
+    app = AppTest.from_file(str(ROOT / "cloud.py")).run(timeout=10)
+    assert not app.exception and not app.button
+    for code in ("GHOST_ALLOWED_USER_IDS:invalid_uuid_list", "GHOST_HISTORY_ENABLED:expected_1",
+                 "GOOGLE_OAUTH_CLIENT_SECRET:forbidden", "GHOST_SUPABASE_CA_PEM:root_present",
+                 "GHOST_WRITER_HOST:root_absent"):
+        assert code in caplog.text and code not in app.error[0].value
+    assert "private-marker" not in caplog.text and str(cloud[1]) not in caplog.text
