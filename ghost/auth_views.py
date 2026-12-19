@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from ghost.hosting import hosted
 from ghost.auth import AuthSession, configured
 from ghost.dashboard import DashboardSession
 from ghost.memory.backend import approved_writer
@@ -72,5 +73,6 @@ def require_session() -> DashboardSession:
         st.text_input("Email", key="auth_email", max_chars=254)
         st.text_input("Password", type="password", key="auth_password", max_chars=1024)
         st.form_submit_button("Sign in", on_click=_authenticate, args=(False,))
-        st.form_submit_button("Create account", on_click=_authenticate, args=(True,))
+        if not hosted():
+            st.form_submit_button("Create account", on_click=_authenticate, args=(True,))
     st.stop()

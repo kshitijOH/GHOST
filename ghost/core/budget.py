@@ -1,6 +1,7 @@
 """Shared, in-memory request accounting for synchronous calls."""
 
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -12,9 +13,10 @@ class LimitReached(Exception):
 
 
 class RequestBudget:
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, reserve: Callable[[], None] | None = None) -> None:
         if type(limit) is not int or limit < 0:
             raise ValueError("Expected a non-negative request limit.")
+        self._reserve = reserve
         self._limit = limit
         self._used = 0
         self._lock = Lock()
@@ -32,6 +34,8 @@ class RequestBudget:
         with self._lock:
             if self._used >= self._limit:
                 raise LimitReached("Request limit reached.")
+            if self._reserve:
+                self._reserve()
             self._used += 1
 
     @contextmanager

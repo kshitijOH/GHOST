@@ -17,6 +17,7 @@ from ghost.core.models import (
 from ghost.core.workflow import WorkflowResult
 from ghost.dashboard import DashboardSession
 from ghost.integrations.google_approval import Preview
+from ghost.hosting import hosted
 from ghost.memory.storage import MIME_TYPES, PRIVATE_MAX_BYTES
 from ghost.tools.builtin import CalculationResult, TextResult
 from ghost.tools.research import ResearchReport
@@ -178,17 +179,23 @@ def render_downloads(session: DashboardSession) -> None:
     for item in result.state.artifacts:
         fetch = partial(session.download, result.execution_id, item.id)
         try:
-            fetch()  # Check availability now. Recheck the same IDs on click.
+            content = fetch()
         except ValueError:
             st.warning("A deliverable is unavailable or could not be verified.")
             continue
         with st.container(border=True):
             st.text(item.filename)
             st.caption(f"{item.file_type.upper()} · {item.size_bytes:,} bytes · Verification passed")
-            st.download_button(
-                f"Download {item.file_type.upper()}", data=fetch, file_name=item.filename,
-                mime=MIME_TYPES[item.file_type], key=f"download_{item.id}", on_click="ignore",
-            )
+            if hosted():
+                from ghost.history_views import private_download
+
+                if st.button(f"Prepare private {item.file_type.upper()}", key=f"prepare_{item.id}"):
+                    private_download(item.filename, item.file_type, content, f"current_{item.id}")
+            else:
+                st.download_button(
+                    f"Download {item.file_type.upper()}", data=fetch, file_name=item.filename,
+                    mime=MIME_TYPES[item.file_type], key=f"download_{item.id}", on_click="ignore",
+                )
 
             if session.storage_enabled and session.recorded_id == result.execution_id:
                 if item.size_bytes > PRIVATE_MAX_BYTES:
@@ -229,6 +236,9 @@ PROVIDER_MESSAGES = {
 def render_usage(session: DashboardSession) -> None:
     st.subheader("Session usage")
     st.caption("Local request budgets across assignments. Provider-wide quotas are unknown.")
+    if hosted():
+        st.caption("Additional daily limits apply across sessions. Requests stop if quota "
+                   "is exhausted or cannot be confirmed.")
     for name, budget, status in session.providers:
         used, left = budget.used, budget.remaining
         st.text(f"{name} · {used} of {used + left} requests used · {left} remaining")

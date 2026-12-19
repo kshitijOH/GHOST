@@ -1,0 +1,225 @@
+"""Offline deployment boundary checks. All Supabase and provider calls are isolated."""
+
+import ssl
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
+from uuid import uuid4
+
+import httpx
+import psycopg
+import pytest
+import requests
+from streamlit.testing.v1 import AppTest
+
+from ghost import auth, config, hosting
+from ghost.core.budget import LimitReached
+from ghost.dashboard import DashboardSession
+from ghost.integrations import google_oauth
+from ghost.memory import backend, quota
+from ghost.memory.history import Claim
+from tests.auth_support import OfflineAuth, sign_in
+from tests.test_app import configured_preview
+from tests.test_downloads import proposal
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def cloud(monkeypatch, tmp_path):
+    service = OfflineAuth(monkeypatch)
+    owner = uuid4()
+    original = service.handle
+
+    def handle(request):
+        response = original(request)
+        if request.url.path.endswith("/token"):
+            service.users[response.json()["access_token"]]["id"] = str(owner)
+        return response
+
+    monkeypatch.setattr(service, "handle", handle)
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.offline_auth = service
+    for name, value in {
+        "GHOST_HOSTED": "1", "GHOST_ALLOWED_USER_IDS": str(owner),
+        "GHOST_HISTORY_ENABLED": "1", "GHOST_STORAGE_ENABLED": "1",
+        "GHOST_WRITER_HOST": "aws-0-test-1.pooler.supabase.com",
+        "GHOST_WRITER_PASSWORD": "offline", "GHOST_SUPABASE_CA_PEM": "invalid",
+        "GEMINI_API_KEY": "offline-key", "GEMINI_MODEL": "gemini-test",
+        "TAVILY_API_KEY": "offline-search",
+    }.items():
+        monkeypatch.setenv(name, value)
+    for key in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GEMINI_FALLBACK_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    return service, owner
+
+
+def test_closed_entry_and_disabled_signup(cloud, monkeypatch):
+    service, owner = cloud
+    entry = str(ROOT / "cloud.py")
+    monkeypatch.delenv("GHOST_HOSTED")
+    app = AppTest.from_file(entry).run(timeout=10)
+    assert app.error and not app.exception and not app.button
+    monkeypatch.setenv("GHOST_HOSTED", "1")
+    app = AppTest.from_file(entry).run(timeout=10)
+    assert not app.exception and [b.label for b in app.button] == ["Sign in"]
+    auth.AuthSession().authenticate("user@example.org", "fixture", register=True)
+    assert not service.calls
+    sign_in(app)
+    session = app.session_state["ghost_session"]
+    assert session._actor == owner and session.history_enabled and session.storage_enabled
+    assert not session.gmail.available() and not session.sheets.available()
+    monkeypatch.setenv("GHOST_ALLOWED_USER_IDS", str(uuid4()))
+    app.run()
+    assert "ghost_session" not in app.session_state and not app.text_area
+    sign_in(app)
+    assert "ghost_session" not in app.session_state
+
+
+@pytest.mark.parametrize("key", ["GHOST_SUPABASE_CA_PEM", "GHOST_ALLOWED_USER_IDS",
+                                 "GHOST_HISTORY_ENABLED", "GHOST_STORAGE_ENABLED"])
+def test_missing_settings_close_access(cloud, monkeypatch, key):
+    assert hosting.ready()
+    monkeypatch.delenv(key)
+    assert not hosting.ready()
+
+
+def test_no_dotenv_or_google_on_host(cloud, monkeypatch):
+    config.ENV_FILE.write_text("GEMINI_FALLBACK_MODEL=gemini-dotenv\n")
+    assert not config.load_settings().gemini_fallback_model
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "123-fixture.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "x" * 20)
+    assert not hosting.ready() and not google_oauth.configured()
+    monkeypatch.setenv("GHOST_ALLOWED_USER_IDS", f"{cloud[1]},bad")
+    assert not hosting.ready()
+
+
+def test_tls_temp_ca_and_cleanup(cloud, monkeypatch):
+    # Public trust anchor from the local platform. No project credentials.
+    cert = ssl.create_default_context().get_ca_certs(binary_form=True)[0]
+    pem = ssl.DER_cert_to_PEM_cert(cert)
+    seen = []
+
+    def connect(**kw):
+        assert kw["sslmode"] == "verify-full" and kw["user"] == "ghost_history_backend.offline"
+        path = Path(kw["sslrootcert"])
+        assert not path.stat().st_mode & 0o077 and path.read_text() == pem
+        seen.append(path)
+        raise psycopg.OperationalError("offline")
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    with pytest.raises(backend.BackendUnavailable):
+        backend._open()
+    assert not seen
+    monkeypatch.setenv("GHOST_SUPABASE_CA_PEM", pem)
+    with pytest.raises(psycopg.OperationalError):
+        backend._open()
+    assert len(seen) == 1 and not seen[0].exists()
+
+
+def test_reservation_commit_and_denial(cloud, monkeypatch):
+    claim = Claim(cloud[1], uuid4(), "data_analyst")
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = (True,)
+    commit_error = False
+
+    @contextmanager
+    def connect():
+        yield conn
+        if commit_error:
+            raise backend.BackendUnavailable("private-marker")
+
+    monkeypatch.setattr(quota, "connect_writer", connect)
+    quota.reserve(claim, "gemini")
+    assert "SET LOCAL ROLE ghost_finalizer" in cur.execute.call_args_list[1].args
+    assert cur.execute.call_args.args[1] == (claim.owner, claim.execution, "gemini")
+    commit_error = True
+    with pytest.raises(LimitReached) as exc:
+        quota.reserve(claim, "gemini")
+    assert "private-marker" not in str(exc.value)
+    commit_error = False
+    cur.fetchone.return_value = (False,)
+    with pytest.raises(LimitReached):
+        quota.reserve(claim, "tavily")
+
+
+def test_same_owner_new_session_cannot_skip_reservation(cloud, monkeypatch):
+    # Server counter fixture shared by two fresh dashboard instances.
+    calls = []
+
+    def reserve(claim, provider):
+        key = (claim.owner, provider)
+        if key in calls:
+            raise LimitReached
+        calls.append(key)
+
+    monkeypatch.setattr("ghost.dashboard.reserve", reserve)
+    for index in range(2):
+        session = DashboardSession(cloud[0].login())
+        with pytest.raises(LimitReached):
+            session._gemini.charge()
+        session._claim = Claim(cloud[1], session.submission_id, "data_analyst")
+        for budget in (session._gemini, session._tavily):
+            if index:
+                with pytest.raises(LimitReached):
+                    budget.charge()
+                assert budget.used == 0
+            else:
+                budget.charge()
+    assert calls == [(cloud[1], "gemini"), (cloud[1], "tavily")]
+
+
+def test_hosted_download_uses_only_private_component(cloud, monkeypatch, tmp_path):
+    from ghost.tools import documents, excel
+    for module in (config, excel, documents):
+        monkeypatch.setattr(module, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr("ghost.auth_views.approved_writer", lambda: None)
+    private = Mock()
+    monkeypatch.setattr("ghost.history_views._private_file", private)
+    app, client, search = configured_preview(monkeypatch, tmp_path)
+    client.side_effect = None
+    client.return_value.models.generate_content.return_value = proposal()
+    app.text_area[0].input("Create Excel, Word and PDF examples").run()
+    app.button(key="run_assignment").click().run()
+    assert not app.exception and not app.get("download_button")
+    buttons = [b for b in app.button if b.label.startswith("Prepare private")]
+    assert len(buttons) == 3 and not private.called
+    buttons[0].click().run()
+    private.assert_called_once()
+    assert private.call_args.kwargs["data"]["body"]
+    app.button(key="logout").click().run()
+    assert not app.get("download_button") and not app.text_area
+    search.assert_not_called()
+
+
+def test_private_sql_contract():
+    sql = (ROOT / "supabase/migrations/20261220000100_hosted_provider_limits.sql").read_text()
+    for clause in ("enable row level security", "security definer",
+                   "set search_path = pg_catalog, pg_temp", "on conflict",
+                   "session_user <> 'ghost_history_backend'", "owner_id = subject_id",
+                   "execution_id = run_id", "if not found then", "to ghost_finalizer;"):
+        assert clause in sql
+    assert sql.count("grant ") == 1
+
+
+def test_denial_stops_both_transports(cloud, monkeypatch):
+    import httpx2
+
+    blocked = Mock(side_effect=LimitReached("offline denied"))
+    monkeypatch.setattr("ghost.dashboard.reserve", blocked)
+    send = Mock(side_effect=AssertionError("Unexpected network request"))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(requests.Session, "send", send)
+    session = DashboardSession(cloud[0].login())
+    claim = Claim(cloud[1], session.submission_id, "data_analyst")
+    session._claim = claim
+    with pytest.raises(LimitReached):
+        session._client.generate_text("offline")
+    session._client.close()
+    with pytest.raises(LimitReached):
+        session._search.search("offline")
+    assert [c.args for c in blocked.call_args_list] == [(claim, "gemini"), (claim, "tavily")]
+    send.assert_not_called()
+    assert session._gemini.used == session._tavily.used == 0

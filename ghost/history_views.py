@@ -28,6 +28,11 @@ export default function({data, parentElement}) {
 """)
 
 
+def private_download(filename: str, kind: str, content: bytes, key: str) -> None:
+    _private_file(data={"filename": filename, "mime": MIME_TYPES[kind],
+                        "body": b64encode(content).decode("ascii")}, key=key)
+
+
 def render_history(session: DashboardSession) -> None:
     with st.expander("Assignment history"):
         st.caption(f"Latest {LIMIT} assignments, newest first. Times in UTC. Refresh for new results.")
@@ -90,8 +95,5 @@ def render_history(session: DashboardSession) -> None:
                         if content is None:
                             st.warning("Private copy unavailable, unverified or transfer limit reached.")
                         else:
-                            _private_file(data={
-                                "filename": f"{row.artifact_id}.{row.file_type}",
-                                "mime": MIME_TYPES[row.file_type],
-                                "body": b64encode(content).decode("ascii"),
-                            }, key=f"file_{row.artifact_id}")
+                            private_download(f"{row.artifact_id}.{row.file_type}", row.file_type,
+                                             content, f"file_{row.artifact_id}")

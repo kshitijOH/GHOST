@@ -2,9 +2,12 @@
 
 import os
 import re
+import ssl
+from tempfile import NamedTemporaryFile
 from contextlib import contextmanager
 from pathlib import Path
 
+from ghost.hosting import hosted
 from ghost.config import load_settings
 from ghost.memory.history import HistoryWriter
 
@@ -18,6 +21,24 @@ class BackendUnavailable(RuntimeError):
     """Never propagate connection strings, exception details or query parameters."""
 
 
+@contextmanager
+def _root_certificate():
+    if not hosted():
+        if not CA.is_file() or CA.is_symlink():
+            raise BackendUnavailable
+        yield str(CA)
+        return
+    pem = os.environ.get("GHOST_SUPABASE_CA_PEM", "").strip()
+    if not re.fullmatch(r"-----BEGIN CERTIFICATE-----[a-zA-Z0-9+/=\s]+-----END CERTIFICATE-----", pem):
+        raise BackendUnavailable
+    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
+    # libpq reads the CA during connect. Unlink the private temporary file immediately after.
+    with NamedTemporaryFile(mode="w", encoding="ascii") as cert:
+        cert.write(pem + "\n")
+        cert.flush()
+        yield cert.name
+
+
 def _open():
     import psycopg
 
@@ -26,7 +47,7 @@ def _open():
     project = re.fullmatch(r"https://([a-z0-9]+)\.supabase\.co/?", url)
     host = settings.ghost_writer_host
     secret = settings.ghost_writer_password
-    if not project or not host or not secret or not CA.is_file() or CA.is_symlink():
+    if not project or not host or not secret:
         raise BackendUnavailable
     ref = project[1]
     if host == f"db.{ref}.supabase.co":
@@ -39,12 +60,13 @@ def _open():
     if any(name in os.environ for name in ("PGSERVICE", "PGSERVICEFILE", "PGHOSTADDR",
                                             "PGOPTIONS", "PGSSLCERT", "PGSSLKEY")):
         raise BackendUnavailable
-    return psycopg.connect(
-        host=host, port=5432, dbname="postgres", user=username,
-        password=secret.get_secret_value(), sslmode="verify-full", sslrootcert=str(CA),
-        gssencmode="disable", connect_timeout=8, prepare_threshold=None, autocommit=False,
-        application_name="ghost_history", tcp_user_timeout=15000,
-    )
+    with _root_certificate() as ca:
+        return psycopg.connect(
+            host=host, port=5432, dbname="postgres", user=username,
+            password=secret.get_secret_value(), sslmode="verify-full", sslrootcert=ca,
+            gssencmode="disable", connect_timeout=8, prepare_threshold=None, autocommit=False,
+            application_name="ghost_history", tcp_user_timeout=15000,
+        )
 
 
 def _check(connection):

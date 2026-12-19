@@ -2,6 +2,8 @@
 
 From a high-level objective to verified work.
 
+[Invite-only deployment guide](docs/DEPLOYMENT.md) · Use `cloud.py` for Community Cloud and `app.py` locally.
+
 GHOST can propose a plan and sequentially run validated tasks through
 registered tools. It verifies calculator results, checks explicit output
 requirements and limits recovery to safe, bounded actions.

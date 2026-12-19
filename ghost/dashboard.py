@@ -10,7 +10,9 @@ from uuid import UUID, uuid4, uuid5
 from ghost.agents.employees import employee, select_employee
 from ghost.auth import AuthSession
 
-from ghost.core.budget import RequestBudget
+from ghost.core.budget import LimitReached, RequestBudget
+from ghost.hosting import hosted
+from ghost.memory.quota import reserve
 from ghost.core.executor import ExecutionPolicy
 from ghost.core.llm_client import GeminiClient, ProviderAttempt
 from ghost.core.models import (
@@ -57,7 +59,11 @@ class DashboardSession:
         if self._actor is None:
             raise PermissionError("Sign in required.")
         self.google = GoogleSession(auth, self._actor)
-        self._gemini, self._tavily = budgets or self.new_budgets()
+        if hosted():
+            self._gemini = RequestBudget(4, reserve=lambda: self._reserve("gemini"))
+            self._tavily = RequestBudget(2, reserve=lambda: self._reserve("tavily"))
+        else:
+            self._gemini, self._tavily = budgets or self.new_budgets()
         self._client = GeminiClient(outbound_budget=self._gemini)
         self.configured = self._client.is_configured()
         self.duration = 0.0
@@ -89,6 +95,13 @@ class DashboardSession:
         self.started = False
         self.result: WorkflowResult | None = None
         self._bind_request(request_refs)
+
+    def _reserve(self, provider: str) -> None:
+        claim = self._claim
+        if (not claim or claim.owner != self._actor or claim.execution != self.submission_id
+                or not self._auth.active_for(claim.owner)):
+            raise LimitReached("No authenticated execution.")
+        reserve(claim, provider)
 
     def _bind_request(self, refs: tuple[str, ...] = ()) -> None:
         """A browser nonce identifies a request. Only verified auth determines its owner."""

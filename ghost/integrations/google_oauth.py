@@ -14,6 +14,7 @@ import httpx
 from google.oauth2 import id_token
 from pydantic import SecretStr
 
+from ghost.hosting import hosted
 from ghost.auth import AuthSession
 from ghost.config import load_settings
 from ghost.core.models import utc_now
@@ -28,6 +29,8 @@ _EXPIRED = "Google access expired. Connect again to continue."
 
 
 def _credentials() -> tuple[str, str]:
+    if hosted():
+        raise ValueError("Local Google integration only.")
     settings = load_settings()
     if settings.google_oauth_client_id and settings.google_oauth_client_secret:
         client = settings.google_oauth_client_id.get_secret_value()
@@ -128,7 +131,7 @@ class GoogleSession:
             self.cancel()
 
     def _current(self) -> None:
-        if not self._auth.active_for(self._owner):
+        if hosted() or not self._auth.active_for(self._owner):
             self.clear()
         elif self._connection and utc_now() >= self._connection.expires_at:
             self.clear()

@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
+from ghost.hosting import allowed_owners, hosted
 from ghost.config import load_settings
 from ghost.memory.recent import HistoryItem, recent
 from ghost.memory.assignments import insert_assignment, matches_history
@@ -73,6 +74,9 @@ class AuthSession:
             if self._used:
                 return
             self._used = True
+            if register and hosted():
+                self.message = "Registration is disabled."
+                return
             email = email.strip()
             if (len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
                     or not password or len(password) > 1024):
@@ -110,7 +114,8 @@ class AuthSession:
     def active_for(self, owner: UUID) -> bool:
         """Local invalidation check only. Protected operations still call verify()."""
         with self._lock:
-            return bool(self._token and self._owner == owner and time() < self._expires)
+            return bool(self._token and self._owner == owner and time() < self._expires
+                        and (not hosted() or owner in allowed_owners()))
 
     def verify(self) -> UUID | None:
         """Ask Supabase for the current user and reject changes to the login identity."""
@@ -129,6 +134,9 @@ class AuthSession:
                     self._clear(EXPIRED)
                     return None
                 owner = UUID(user.id)
+                if hosted() and owner not in allowed_owners():
+                    self._clear("This workspace is restricted to invited users.")
+                    return None
                 if (self._owner and self._owner != owner) or time() >= self._expires:
                     self._clear(EXPIRED)
                     return None
@@ -143,8 +151,7 @@ class AuthSession:
     @contextmanager
     def _history_client(self, owner: UUID):
         with self._lock:
-            if (not self._token or not self._owner or owner != self._owner
-                    or time() >= self._expires):
+            if not self.active_for(owner):
                 raise ValueError("No active owner.")
             url, key = _settings()
             with _http() as client:

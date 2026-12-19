@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ghost.hosting import hosted
+
 if TYPE_CHECKING:
     from pydantic import SecretStr
 
@@ -33,8 +35,10 @@ def load_settings() -> Settings:
     from pydantic import SecretStr
 
     try:
-        with ENV_FILE.open(encoding="utf-8") as source:
-            local = dotenv_values(stream=source, interpolate=False)
+        local = {}
+        if not hosted():
+            with ENV_FILE.open(encoding="utf-8") as source:
+                local = dotenv_values(stream=source, interpolate=False)
     except FileNotFoundError:
         local = {}
     except (OSError, UnicodeError):

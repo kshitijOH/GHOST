@@ -5,12 +5,15 @@ import re
 
 import streamlit as st
 
+from ghost.hosting import hosted
 from ghost.integrations.google_actions import DRIVE_FILE, GMAIL_SEND
 from ghost.integrations.google_sheets import SheetReceipt
 from ghost.integrations.google_oauth import GoogleSession, configured
 
 
 def _local_dashboard() -> bool:
+    if hosted():
+        return False
     host = st.context.headers.get("Host", "")
     return bool(re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host))
 
