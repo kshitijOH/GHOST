@@ -8,7 +8,7 @@ from pydantic import Field
 
 from ghost.core.models import EmployeeId, ExecutionPlan, Record, Text
 
-ToolName = Literal["web_research", "calculator", "excel", "word", "pdf", "gemini_text"]
+ToolName = Literal["web_research", "calculator", "excel", "word", "pdf", "gemini_text", "sheets_export", "gmail_send"]
 
 
 class EmployeeProfile(Record):
@@ -36,7 +36,7 @@ EMPLOYEES = _registry(
     EmployeeProfile(
         id="data_analyst", name="Data Analyst",
         instructions="Analyse supplied figures, compare values and prepare spreadsheets.",
-        allowed_tools={"calculator", "excel", "gemini_text"},
+        allowed_tools={"calculator", "excel", "gemini_text", "sheets_export"},
         quality_criteria=("Use calculator results for arithmetic.", "Preserve units and precision."),
     ),
     EmployeeProfile(

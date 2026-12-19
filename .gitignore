@@ -32,3 +32,4 @@ outputs/
 
 # Local database certificates and private acceptance manifests
 .secrets/
+client_secret*.json

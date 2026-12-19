@@ -7,12 +7,16 @@ from urllib.parse import urlsplit
 
 import streamlit as st
 
+from ghost.integrations.google_gmail import MailReceipt
+from ghost.integrations.google_sheets import SheetReceipt, a1_extent
+
 from ghost.agents.employees import EMPLOYEES
 from ghost.core.models import (
     ExecutionEvent, ExecutionPlan, RecoveryDecision, TaskStatus,
 )
 from ghost.core.workflow import WorkflowResult
 from ghost.dashboard import DashboardSession
+from ghost.integrations.google_approval import Preview
 from ghost.memory.storage import MIME_TYPES, PRIVATE_MAX_BYTES
 from ghost.tools.builtin import CalculationResult, TextResult
 from ghost.tools.research import ResearchReport
@@ -89,6 +93,13 @@ class LivePlan:
 
 
 def _output(output) -> None:
+    if isinstance(output, MailReceipt):
+        st.success("Gmail accepted the message and returned an ID. Delivery is unconfirmed.")
+        return
+    if isinstance(output, SheetReceipt):
+        st.link_button("Open verified spreadsheet",
+                       f"https://docs.google.com/spreadsheets/d/{output.spreadsheet_id}/edit#gid={output.tab_id}")
+        return
     if isinstance(output, CalculationResult):
         st.text(f"Result: {output.value}")
     elif isinstance(output, TextResult):
@@ -110,7 +121,9 @@ def _output(output) -> None:
 
 def render_execution(result: WorkflowResult) -> None:
     """Render a completed or interrupted snapshot without invoking the workflow."""
-    label = "Local check" if result.plan_source == "supplied" else "Assignment"
+    google = result.state and result.state.plan and any(
+        task.capability in {"gmail_send", "sheets_export"} for task in result.state.plan.tasks)
+    label = "Local check" if result.plan_source == "supplied" and not google else "Assignment"
     st.subheader(f"{label} · {OUTCOMES[result.status]}")
     if result.error:
         st.caption(REASONS.get(result.error, "Execution stopped before completion."))
@@ -120,7 +133,7 @@ def render_execution(result: WorkflowResult) -> None:
         return
     numbers = {task.id: i for i, task in enumerate(state.plan.tasks, 1)}
     _progress({task.id: task.status for task in state.plan.tasks})
-    st.caption("Supplied local plan" if result.plan_source == "supplied" else "Validated planner output")
+    st.caption(("Supplied Google action" if google else "Supplied local plan") if result.plan_source == "supplied" else "Validated planner output")
     proofs = {proof.task_id: proof for proof in state.verifications}
     for task in state.plan.tasks:
         proof = proofs.get(task.id)
@@ -246,6 +259,31 @@ def render_usage(session: DashboardSession) -> None:
         st.text(f"Assignment execution time · {session.duration:.3f} s excluding approval waits")
 
 
+def _render_google_preview(preview: Preview) -> None:
+    call = preview.challenge.invocation
+    args = json.loads(preview.challenge.arguments_json)
+    st.text(f"Google account · {preview.account.email}")
+    if call.tool == "gmail_send":
+        st.warning("Approve one email to all listed recipients. Sending cannot be undone.")
+        details = {"To": args["to"], "Subject": args["subject"], "Plain text": args["body"]}
+        file = preview.attachment
+        details["Attachment"] = ({
+            "filename": f"{file.artifact_id}.{file.file_type}",
+            "bytes": file.size_bytes, "SHA-256": file.sha256,
+        } if file else None)
+    else:
+        st.warning("Approve one spreadsheet export into a new tab. No existing cells will be replaced.")
+        rows = args["rows"]
+        details = {
+            "Spreadsheet": args["spreadsheet_id"] or "Create new file",
+            "Title": preview.destination_title, "New tab": args["tab"],
+            "Range": a1_extent(rows), "Rows in order": rows,
+        }
+    # Quoted, escaped values preserve types and expose invisible controls.
+    st.code(json.dumps(details, ensure_ascii=True, indent=2), language="json", wrap_lines=True)
+    st.caption(f"Single use · valid until {preview.expires:%H:%M:%S UTC} or the earlier execution deadline.")
+
+
 def render_approval(session: DashboardSession) -> None:
     proposal = session.pending()
     if not proposal:
@@ -261,6 +299,18 @@ def render_approval(session: DashboardSession) -> None:
     st.text(_text(task.description))
     if task.expected_output:
         st.text(_text(task.expected_output))
+    if spec.side_effect == "external_write":
+        preview = session.google_preview(proposal)
+        if preview:
+            _render_google_preview(preview)
+            st.button("Approve once", key=f"approve_{preview.ticket}", on_click=session.decide,
+                      args=(call.execution_id, call.id, True), kwargs={"ticket": preview.ticket})
+        else:
+            st.warning("No valid, authorized preview. This external action cannot run.")
+        for label in ("Reject", "Cancel"):
+            st.button(label, key=f"{label}_{call.id}", on_click=session.decide,
+                      args=(call.execution_id, call.id, False), kwargs={"cancel": label == "Cancel"})
+        return
     args = json.loads(proposal.arguments_json)
     if call.tool == "calculator":
         st.text(f"{args['operation']} · {args['left']} and {args['right']}")
@@ -272,5 +322,4 @@ def render_approval(session: DashboardSession) -> None:
         st.text(_text(f"Create local file · {args.get('filename', '')}"))
     for label, approve in (("Approve", True), ("Reject", False)):
         st.button(label, key=f"{label}_{call.id}", on_click=session.decide,
-                  args=(call.execution_id, call.id, approve),
-                  disabled=approve and spec.side_effect == "external_write")
+                  args=(call.execution_id, call.id, approve))

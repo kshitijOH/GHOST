@@ -23,6 +23,8 @@ class Settings:
     gemini_fallback_model: str | None = None
     ghost_writer_host: str | None = None
     ghost_writer_password: "SecretStr | None" = None
+    google_oauth_client_id: "SecretStr | None" = None
+    google_oauth_client_secret: "SecretStr | None" = None
 
 
 def load_settings() -> Settings:
@@ -52,6 +54,8 @@ def load_settings() -> Settings:
         tavily_api_key=secret("TAVILY_API_KEY"),
         ghost_writer_host=value("GHOST_WRITER_HOST"),
         ghost_writer_password=secret("GHOST_WRITER_PASSWORD"),
+        google_oauth_client_id=secret("GOOGLE_OAUTH_CLIENT_ID"),
+        google_oauth_client_secret=secret("GOOGLE_OAUTH_CLIENT_SECRET"),
         supabase_url=secret("SUPABASE_URL"),
         supabase_key=secret("SUPABASE_KEY"),
     )

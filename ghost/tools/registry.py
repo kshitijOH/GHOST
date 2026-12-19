@@ -129,6 +129,7 @@ class ToolRegistry:
 
     def __init__(self, *, reviewer: Reviewer | None = None) -> None:
         self._entries: dict[str, tuple[ToolSpec, Handler]] = {}
+        self._enabled: dict[str, Callable[[], bool]] = {}
         self._reviewer = reviewer
         self._pending: dict[UUID, ApprovalChallenge] = {}
         self._lock = Lock()
@@ -163,22 +164,28 @@ class ToolRegistry:
                 raise ValueError("Invalid or consumed challenge.")
             del self._pending[challenge.invocation.id]
 
-    def register(self, spec: ToolSpec, handler: Handler) -> None:
+    def register(self, spec: ToolSpec, handler: Handler, *,
+                 enabled: Callable[[], bool] | None = None) -> None:
         spec = ToolSpec.model_validate(spec)
         if spec.name in self._entries or not callable(handler):
             raise ValueError("Duplicate tool or invalid handler.")
         self._entries[spec.name] = (spec, handler)
+        if enabled:
+            self._enabled[spec.name] = enabled
 
     def lookup(self, name: str) -> ToolSpec:
         if name not in self._entries:
             raise LookupError("Unknown tool.")
-        return self._entries[name][0]
+        spec = self._entries[name][0]
+        if name in self._enabled and not self._enabled[name]():
+            return spec.model_copy(update={"available": False})
+        return spec
 
     def discover(
         self, *, category: str | None = None, available: bool | None = None
     ) -> tuple[ToolSpec, ...]:
         return tuple(
-            spec for spec, _ in self._entries.values()
+            spec for spec in map(self.lookup, self._entries)
             if (category is None or category == spec.category)
             and (available is None or available is spec.available)
         )
@@ -256,7 +263,7 @@ class ToolRegistry:
             return finish("permission_denied")
         if call.tool not in self._entries:
             return finish("unknown_tool")
-        spec, handler = self._entries[call.tool]
+        spec, handler = self.lookup(call.tool), self._entries[call.tool][1]
         if not spec.available:
             return finish("unavailable")
         if not isinstance(arguments, dict):

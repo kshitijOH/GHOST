@@ -107,6 +107,11 @@ class AuthSession:
                 # SDK and transport errors can include private request or response data.
                 self._clear(UNAVAILABLE)
 
+    def active_for(self, owner: UUID) -> bool:
+        """Local invalidation check only. Protected operations still call verify()."""
+        with self._lock:
+            return bool(self._token and self._owner == owner and time() < self._expires)
+
     def verify(self) -> UUID | None:
         """Ask Supabase for the current user and reject changes to the login identity."""
         with self._lock:

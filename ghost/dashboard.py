@@ -1,12 +1,13 @@
 """Session-local bridge between Streamlit callbacks and the compiled workflow."""
 
+import json
 from collections.abc import Callable
 from os import environ
 from threading import RLock
 from time import monotonic
 from uuid import UUID, uuid4, uuid5
 
-from ghost.agents.employees import select_employee
+from ghost.agents.employees import employee, select_employee
 from ghost.auth import AuthSession
 
 from ghost.core.budget import RequestBudget
@@ -14,11 +15,16 @@ from ghost.core.executor import ExecutionPolicy
 from ghost.core.llm_client import GeminiClient, ProviderAttempt
 from ghost.core.models import (
     ApprovalDecision, ApprovalStatus,
-    DocumentArtifact, ExcelArtifact, ExecutionEvent, ExecutionPlan, TaskStatus, UserObjective,
+    DocumentArtifact, ExcelArtifact, ExecutionEvent, ExecutionPlan, Task, TaskStatus, UserObjective,
 )
 from ghost.core.planner import TaskPlanner
 from ghost.core.tavily_client import TavilySearchClient
 from ghost.core.workflow import GhostWorkflow, WorkflowResult
+from ghost.integrations.google_approval import SCHEMAS, GoogleReviews, Preview
+from ghost.integrations.google_actions import GmailSend, SheetExport
+from ghost.integrations.google_gmail import GMAIL, Gmail
+from ghost.integrations.google_sheets import SHEETS, Sheets
+from ghost.integrations.google_oauth import GoogleSession
 from ghost.memory.recent import FileInfo, HistoryItem
 from ghost.memory.storage import PRIVATE_MAX_BYTES, transfer
 from ghost.memory.history import Claim, HistoryWriter
@@ -50,15 +56,22 @@ class DashboardSession:
         self._actor = auth.verify()
         if self._actor is None:
             raise PermissionError("Sign in required.")
+        self.google = GoogleSession(auth, self._actor)
         self._gemini, self._tavily = budgets or self.new_budgets()
         self._client = GeminiClient(outbound_budget=self._gemini)
         self.configured = self._client.is_configured()
         self.duration = 0.0
-        self._decision: tuple[ApprovalChallenge, ApprovalDecision] | None = None
+        self._decision: tuple[ApprovalChallenge, ApprovalDecision, UUID | None] | None = None
+        self._reviews: GoogleReviews | None = None
+        self.review_notice = ""
         self._search = TavilySearchClient(outbound_budget=self._tavily)
         self.registry = build_registry(
             self._client, search=self._search, excel=True, documents=True, reviewer=self._review,
         )
+        self.gmail = Gmail(self.google)
+        self.registry.register(GMAIL, self.gmail.send, enabled=self.gmail.available)
+        self.sheets = Sheets(self.google)
+        self.registry.register(SHEETS, self.sheets.export, enabled=self.sheets.available)
         self._workflow = GhostWorkflow(
             self.registry, planner=TaskPlanner(self._client, retry_temporary=True),
             policy=ExecutionPolicy(max_api_requests=self._gemini.remaining + self._tavily.remaining),
@@ -129,6 +142,9 @@ class DashboardSession:
         """Invalidate retained button and download callbacks and release private state."""
         with self._lock:
             self._auth.invalidate()
+            self.google.clear()
+            self._reviews = None
+            self.review_notice = ""
             self._actor = self.history = None
             self.history_error = False
             self._claim = self._writer = self.recorded_id = None
@@ -164,7 +180,8 @@ class DashboardSession:
         """Only an explicit new assignment can rearm a consumed callback."""
         with self._lock:
             if request_id == self.submission_id and self.can_reset and self._authorised():
-                self._claim = self.recorded_id = None
+                self._claim = self.recorded_id = self._reviews = None
+                self.review_notice = ""
                 self.saved.clear()
                 self.save_attempts.clear()
                 self._bind_request()
@@ -172,8 +189,40 @@ class DashboardSession:
                 self.duration = 0.0
                 self.submitted = False
 
+    def submit_email(self, request_id: UUID, to: str, subject: str, body: str,
+                     artifact_id: UUID | None = None) -> None:
+        try:
+            action = GmailSend(to=to, subject=subject, body=body, artifact_id=artifact_id)
+            args = action.model_dump(mode="json", exclude_none=True)
+            args["to"] = ",".join(action.to)
+            task = Task(description="Send reviewed plain-text email via Gmail",
+                        capability=GMAIL.name, arguments=args, requires_approval=True,
+                        expected_output="Gmail acceptance", completion_criteria="Message ID returned")
+        except ValueError:
+            self.issue = "Check recipient addresses, subject and plain-text body."
+            return
+        self.submit(request_id, task.description, "executive_assistant", google_task=task)
+
+    def submit_sheet(self, request_id: UUID, title: str, tab: str, rows: str,
+                     destination: str | None = None) -> None:
+        try:
+            action = SheetExport(new_title=None if destination else title,
+                                 spreadsheet_id=destination, tab=tab, rows=rows)
+            if destination and destination not in self.sheets.destinations():
+                raise ValueError
+            args = action.model_dump(exclude_none=True)
+            args["rows"] = json.dumps(action.rows, ensure_ascii=False, separators=(",", ":"))
+            task = Task(description="Export reviewed table to Google Sheets",
+                        capability=SHEETS.name, arguments=args, requires_approval=True,
+                        expected_output="Verified spreadsheet", completion_criteria="Cells match")
+        except (ValueError, RecursionError):
+            self.issue = "Check the file, tab and rectangular JSON table."
+            return
+        self.submit(request_id, task.description, "data_analyst", google_task=task)
+
     def submit(
         self, request_id: UUID, text: str, selection: str, *,
+        google_task: Task | None = None,
         on_plan: Callable[[ExecutionPlan], None] | None = None,
         on_event: Callable[[ExecutionEvent], None] | None = None,
     ) -> None:
@@ -192,7 +241,11 @@ class DashboardSession:
             if not self.configured or not self.registry.catalogue(employee_id=profile.id):
                 self.issue = "This employee is unavailable. Check local provider configuration."
                 return
-            if not self._gemini.remaining:
+            if google_task and (google_task.capability not in SCHEMAS
+                                or not self.registry.lookup(google_task.capability).available):
+                self.issue = "Check Google connection and action limits."
+                return
+            if not google_task and not self._gemini.remaining:
                 self.issue = "The session request limit has been reached."
                 return
             self.issue = None
@@ -205,12 +258,16 @@ class DashboardSession:
                 return
 
             self._claim = Claim(self._actor, request_id, profile.id)
+            self._reviews = GoogleReviews(
+                self._auth, self.google, self._claim, self._attachment, self.sheets.title,
+            )
 
         start = monotonic()
         try:
             self.assignment = self._workflow.run(
                 objective, employee_id=profile.id, execution_id=request_id,
                 on_plan=on_plan, on_event=on_event,
+                **({"plan": ExecutionPlan(tasks=(google_task,))} if google_task else {}),
             )
         except Exception:
             # Provider exceptions may contain private input or HTTP details.
@@ -265,11 +322,62 @@ class DashboardSession:
                 return proposal
         return None
 
+    def _attachment(self, artifact_id: UUID) -> tuple[FileInfo, bytes]:
+        # The resume callback already holds the dashboard lock, possibly on
+        # another thread. Resolve only committed files in the owner's snapshot.
+        row, = (file for item in self.history or () for file in item.files
+                if file.artifact_id == artifact_id and file.owner_id == self._actor
+                and file.execution_id == item.assignment.execution_id)
+        if not self.storage_enabled or not self._transfers_left:
+            raise ValueError("Private file unavailable.")
+        self._transfers_left -= 1
+        content = transfer(self._auth, row)
+        if content is None:
+            raise ValueError("Private file unavailable.")
+        return row, content
+
+    def _bound_google_action(self, proposal: ApprovalChallenge) -> bool:
+        call, claim = proposal.invocation, self._claim
+        if not claim or not self._reviews or call.tool not in SCHEMAS:
+            return False
+        spec = self.registry.lookup(call.tool)
+        state = self.assignment.state
+        return (spec.available and spec.side_effect == "external_write" and spec.requires_approval
+                and spec.input_schema is SCHEMAS[call.tool]
+                and claim.owner == self._actor == state.objective.user_id
+                and claim.execution == call.execution_id == self.submission_id
+                and claim.employee == state.employee_id
+                and call.tool in employee(claim.employee).allowed_tools
+                and state.plan is not None and any(
+                    task.id == call.task_id and task.capability == call.tool
+                    and task.employee_id == claim.employee for task in state.plan.tasks))
+
+    def google_preview(self, proposal: ApprovalChallenge) -> Preview | None:
+        with self._lock:
+            if proposal == self.pending() and self._bound_google_action(proposal):
+                return self._reviews.prepare(proposal)
+            return None
+
     def _review(self, proposal: ApprovalChallenge) -> ApprovalDecision | None:
         pending, self._decision = self._decision, None
-        return pending[1] if pending and pending[0] == proposal else None
+        if not pending or pending[0] != proposal:
+            return None
+        _, decision, ticket = pending
+        if decision.decision == ApprovalStatus.APPROVED and proposal.invocation.tool in SCHEMAS:
+            permit = None
+            if ticket and self._bound_google_action(proposal):
+                permit = self._reviews.consume(proposal, ticket, self._claim)
+            if not permit:
+                self.review_notice = "Review expired or changed. No Google action was authorized."
+                return None
+            if proposal.invocation.tool == SHEETS.name:
+                self.sheets.arm(permit[0].account, proposal)
+            elif proposal.invocation.tool == GMAIL.name:
+                self.gmail.arm(*permit)
+        return decision
 
-    def decide(self, execution_id: UUID, request_id: UUID, approve: bool) -> None:
+    def decide(self, execution_id: UUID, request_id: UUID, approve: bool, *,
+               ticket: UUID | None = None, cancel: bool = False) -> None:
         """Consume one button decision during this exact graph continuation."""
         with self._lock:
             if not self._authorised():
@@ -278,12 +386,20 @@ class DashboardSession:
             if (not proposal or type(approve) is not bool or execution_id != self.submission_id
                     or proposal.invocation.id != request_id):
                 return
-            if approve and self.registry.lookup(proposal.invocation.tool).side_effect == "external_write":
-                return  # No external write preview or authorisation in this dashboard.
+            tool = proposal.invocation.tool
+            external = self.registry.lookup(tool).side_effect == "external_write"
+            if approve and (external or tool in SCHEMAS):
+                if not ticket or not self._bound_google_action(proposal):
+                    return
+            if cancel and approve:
+                return
+            if not approve and self._reviews:
+                self._reviews.discard()
+            self.review_notice = "Review cancelled. No action authorized." if cancel else ""
             self._decision = (proposal, ApprovalDecision(
                 request_id=request_id, decided_by=self._actor,
                 decision=ApprovalStatus.APPROVED if approve else ApprovalStatus.DENIED,
-            ))
+            ), ticket)
             start = monotonic()
             # Retire the button before entering the graph, even on a Streamlit interruption.
             self.issue = (
@@ -293,9 +409,21 @@ class DashboardSession:
             try:
                 self.assignment = self._workflow.resume(execution_id, request_id)
                 self.issue = None
+                if approve and external and not self.review_notice:
+                    summary = self.assignment.summary
+                    task = proposal.invocation.task_id
+                    if not summary or task not in summary.verified:
+                        self.review_notice = (
+                            "External outcome unconfirmed. Check the destination before doing "
+                            "anything else. No automatic retry."
+                        )
             except Exception:
                 pass  # Keep the safe warning. Never redispatch an uncertain decision.
             finally:
+                self.sheets.disarm()
+                self.gmail.disarm()
+                if self._reviews:
+                    self._reviews.discard()
                 self._decision = None
                 self.duration += monotonic() - start
                 self._client.close()

@@ -51,7 +51,8 @@ def test_registry_matches_actual_tools():
     for key, tools in expected.items():
         profile = EMPLOYEES[key]
         assert profile.id == key and profile.instructions and profile.quality_criteria
-        assert profile.allowed_tools == tools
+        optional = {DATA: {"sheets_export"}, EXEC: {"sheets_export", "gmail_send"}}
+        assert profile.allowed_tools == tools | optional.get(key, set())
         assert {c.name for c in registry.catalogue(employee_id=key)} == tools
     assert not build_registry().catalogue(employee_id=RESEARCH)
     with pytest.raises(ValidationError):

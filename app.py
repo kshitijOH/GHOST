@@ -4,6 +4,7 @@ import streamlit as st
 
 from ghost.agents.employees import EMPLOYEES, select_employee
 from ghost.history_views import render_history
+from ghost.google_views import render_gmail, render_google, render_sheets
 from ghost.auth_views import logout, require_session
 from ghost.dashboard import OBJECTIVE_LIMIT
 from ghost.dashboard_views import (
@@ -97,12 +98,16 @@ else:
         "Run assignment", key="run_assignment", type="primary", disabled=session.submitted,
         on_click=submit_assignment, args=(session.submission_id,),
     )
+    render_sheets(session)
+    render_gmail(session)
     if session.issue:
         st.warning(session.issue)
+    if session.review_notice:
+        st.warning(session.review_notice)
     if session.assignment is not None:
         if session.assignment.status == "awaiting_approval":
             render_approval(session)
-        elif session.assignment.state and session.assignment.state.approval_status == "denied":
+        elif session.assignment.state and session.assignment.state.approval_status == "denied" and not session.review_notice:
             st.warning("Action rejected. The proposed tool was not run.")
         elif session.assignment.status != "completed":
             st.warning("The assignment did not complete in full.")
@@ -111,6 +116,7 @@ else:
     render_usage(session)
 
 render_history(session)
+render_google(session.google)
 
 st.button("Sign out", key="logout", on_click=logout)
 if session.configured and session.can_reset:

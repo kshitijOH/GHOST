@@ -1,6 +1,7 @@
 langgraph
 langsmith
 google-genai
+google-auth
 httpx
 httpx2
 tavily-python==0.8.5

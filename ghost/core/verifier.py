@@ -14,6 +14,8 @@ from ghost.core.models import (
     ExcelArtifact,
     FailureReason, OutputRef, Record, Task, VerificationResult, VerificationStatus,
 )
+from ghost.integrations.google_gmail import GmailSend, MailReceipt
+from ghost.integrations.google_sheets import SheetReceipt, SheetExport
 from ghost.tools.builtin import Calculation, CalculationResult, TextRequest, TextResult
 from ghost.tools.registry import Outcome, ToolRegistry, resolve_reference
 from ghost.tools.research import ResearchReport
@@ -196,6 +198,14 @@ class ResultVerifier:
                         or output.filename != inputs.filename or not output.size_bytes
                         or output.file_type != kind or (kind == "pdf" and not output.page_count)
                         or output.relative_path != f"outputs/{task.id.hex}/{inputs.filename}"):
+                    return report("mismatched_result")
+            elif call.tool == "gmail_send":
+                if (not isinstance(inputs, GmailSend) or not isinstance(output, MailReceipt)
+                        or not output.matches(inputs)):
+                    return report("mismatched_result")
+            elif call.tool == "sheets_export":
+                if (not isinstance(inputs, SheetExport) or not isinstance(output, SheetReceipt)
+                        or not output.matches(inputs)):
                     return report("mismatched_result")
             elif call.tool == "excel":
                 if (not isinstance(output, ExcelArtifact) or output.task_id != task.id
