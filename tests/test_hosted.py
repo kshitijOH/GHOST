@@ -233,8 +233,9 @@ def test_denial_stops_both_transports(cloud, monkeypatch):
 def test_cloud_server_gate_diagnostics(cloud, monkeypatch, caplog, option, unsafe):
     import streamlit as st
 
-    original = st.get_option
-    monkeypatch.setattr(st, "get_option", lambda key: unsafe if key == option else original(key))
+    original = st.config.get_option
+    monkeypatch.setattr(st.config, "get_option", lambda key: unsafe if key == option else original(key))
+    monkeypatch.setattr(st, "get_option", st.config.get_option)
     app = AppTest.from_file(str(ROOT / "cloud.py")).run(timeout=10)
     assert not app.exception and not app.button
     assert option not in app.error[0].value
@@ -257,3 +258,49 @@ def test_cloud_settings_diagnostics_are_redacted(cloud, monkeypatch, caplog):
                  "GHOST_WRITER_HOST:root_absent"):
         assert code in caplog.text and code not in app.error[0].value
     assert "private-marker" not in caplog.text and str(cloud[1]) not in caplog.text
+
+
+@pytest.mark.parametrize("case", ["protected", "no_auth", "weak", "cors_off", "dev", "unknown"])
+def test_community_cloud_effective_security(cloud, monkeypatch, caplog, case):
+    import secrets
+    import streamlit as st
+    from streamlit.web.server import server_util
+
+    secret = secrets.token_hex(32)
+    settings = {"auth": {"cookie_secret": "short" if case == "weak" else secret}}
+    if case == "no_auth":
+        settings.clear()
+    store = Mock(load_if_toml_exists=Mock(return_value=True))
+    store.get = settings.get
+    monkeypatch.setattr(server_util, "secrets_singleton", store)
+    monkeypatch.setattr(st, "secrets", settings)
+    overrides = {"server.enableXsrfProtection": False, "server.enableCORS": case != "cors_off",
+                 "global.developmentMode": case == "dev"}
+    original = st.config.get_option
+    monkeypatch.setattr(st.config, "get_option", lambda key: overrides.get(key, original(key)))
+    monkeypatch.setattr(st, "get_option", st.config.get_option)
+    if case == "unknown":
+        monkeypatch.setattr(server_util, "is_xsrf_enabled", Mock(side_effect=RuntimeError(secret)))
+    app = AppTest.from_file(str(ROOT / "cloud.py")).run(timeout=10)
+    assert not app.exception and secret not in caplog.text
+    if case == "protected":
+        assert not app.error and [b.label for b in app.button] == ["Sign in"]
+        # Exercise the installed server's actual HTTP handlers in memory.
+        import asyncio
+        from starlette.applications import Starlette
+        from streamlit.web.server.starlette.starlette_routes import create_upload_routes
+
+        manager = Mock()
+        server = Starlette(routes=create_upload_routes(Mock(), manager, ""))
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server),
+                                         base_url="https://offline.invalid") as client:
+                for method in ("PUT", "DELETE"):
+                    response = await client.request(method, "/_stcore/upload_file/session/file")
+                    assert response.status_code == 403
+        asyncio.run(check())
+        manager.remove_file.assert_not_called()
+        assert not server_util.is_url_from_allowed_origins("https://untrusted.invalid")
+    else:
+        assert app.error and not app.button and "GHOST startup blocked" in caplog.text

@@ -6,12 +6,11 @@ OAuth client, offline token, Gmail or Sheets action is needed in the cloud.
 
 ## Release gates
 
-1. Finish the [natural expiry check](PHASE6.md#outstanding-evidence-and-decision-gates)
-   on the uninterrupted local session. After 62 minutes choose Streamlit menu
-   → Rerun once. Require the expiry notice, login form and no private controls.
-   A new tab, disconnected session or blank sign-in screen is inconclusive.
-   Automatic token refresh stays off. An idle screen and already downloaded
-   bytes cannot be remotely erased.
+1. [Natural expiry](PHASE6.md#natural-session-expiry--pass) passed live on
+   the local dashboard. The operator signed in at 4:07 PM IST on 19 December
+   2026 and used Streamlit Rerun after the required 62 minutes. The expiry
+   notice and sign-in form appeared. Private history, downloads and approval
+   controls disappeared. This release gate is closed.
 2. Confirm enough free capacity, no paid fallback, pay-as-you-go disabled,
    and both configured Gemini models eligible for free use. Keep the test
    group small. Check the Supabase plan, database, Storage, egress and Auth
@@ -99,7 +98,27 @@ GEMINI_API_KEY = "<free-tier-key>"
 GEMINI_MODEL = "<existing-primary>"
 GEMINI_FALLBACK_MODEL = "<existing-approved-free-fallback>"
 TAVILY_API_KEY = "<free-tier-key>"
+
+[auth]
+cookie_secret = "<generate a fresh 64-character lowercase hex secret>"
 ```
+
+Keep `[auth]` last, below every root-level setting. Generate the section
+once on macOS with the following clipboard-only command. Replace the
+example section with the clipboard contents. Never duplicate the section
+or reuse a Supabase password. Save and reboot the hosted app.
+
+```sh
+.venv/bin/python -c 'import secrets; print("[auth]"); print("cookie_secret =", chr(34) + secrets.token_hex(32) + chr(34))' | pbcopy
+```
+
+[Community Cloud overrides](https://docs.streamlit.io/deploy/streamlit-community-cloud/status)
+the raw XSRF flag. Streamlit 1.68.0 also enables XSRF through the
+[auth section](https://docs.streamlit.io/develop/api-reference/configuration/config.toml).
+GHOST checks the effective server predicate and requires the cookie secret
+when relying on that path. Supabase remains the identity provider.
+CORS must be enabled independently. Recheck the internal server predicates
+before upgrading Streamlit. Missing or unknown protections block startup.
 
 3. Use one UUID without a comma if only one owner is approved. Leave out the
    fallback line if unconfirmed. The hosted entry refuses missing mandatory
@@ -148,9 +167,13 @@ mocked database calls and static SQL checks.
 and saved. The hosted provider quota migration ran successfully. The read-only
 verification returned true for all five checks (`restricted_function`,
 `private_table`, `restricted_callers`, `clients_excluded`, `no_direct_access`).
-This confirms permission metadata. Runtime quota enforcement across logins
-and the Linux Cloud build still need hosted validation.
+This confirms permission metadata. Hosted runtime quota enforcement remains
+unverified.
 
-**Pending release gate** — The uninterrupted natural session expiry test is
-in progress with a scheduled check at 5:09 PM IST. Record the actual result
-before public release. Git publication and deployment await separate approval.
+**Hosted startup pending** — The operator confirmed Python 3.12.16 and
+dependency installation. The initial deployment stopped at the raw XSRF
+flag check. The effective-protection change passed 22 focused offline tests,
+including in-memory rejection of tokenless requests. Hosted acceptance
+requires the approved code update and the final `[auth]` section above.
+After the hosted reboot, confirm the invite-only sign-in page loads without
+a startup warning. If blocked, inspect only the sanitised startup labels.
