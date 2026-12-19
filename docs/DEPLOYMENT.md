@@ -167,47 +167,35 @@ mocked database calls and static SQL checks.
 and saved. The hosted provider quota migration ran successfully. The read-only
 verification returned true for all five checks (`restricted_function`,
 `private_table`, `restricted_callers`, `clients_excluded`, `no_direct_access`).
-This confirms permission metadata. Hosted runtime quota enforcement remains
-unverified.
+Hosted startup subsequently passed with Python 3.12.16 and the effective
+XSRF protection check.
 
-**Hosted startup pending** — The operator confirmed Python 3.12.16 and
-dependency installation. The initial deployment stopped at the raw XSRF
-flag check. The effective-protection change passed 22 focused offline tests,
-including in-memory rejection of tokenless requests. Hosted acceptance
-requires the approved code update and the final `[auth]` section above.
-After the hosted reboot, confirm the invite-only sign-in page loads without
-a startup warning. If blocked, inspect only the sanitised startup labels.
+## Phase 8 — Deployed MVP
 
-## Phase 8 — Daily usage visibility
+**Closed with deferred acceptance.** [GHOST v1.0](https://ghost-ai-employee.streamlit.app)
+is deployed on Streamlit Community Cloud with an invite-only workspace.
 
-The operator confirmed hosted Gemini usage of 4/4 for the user and 4/12
-for the project. The session counter showed only 1/4. The fourth daily
-reservation was for planning. Generated-text display still awaits a live
-check after reset. Authentication, history, private retrieval, user isolation
-and corrected routing passed operator checks.
+| Operator-reported hosted acceptance | Result |
+| --- | --- |
+| Authentication, execution engine and persistence | Passed |
+| Private artifact retrieval and user isolation | Passed |
+| Corrected automatic routing and research prohibition | Passed |
+| Daily quota enforcement, dashboard, refresh and account-specific usage | Passed |
+| Generated-text display | **Deferred — Gemini daily user quota exhausted** |
 
-Before publishing the dashboard change, apply only the additive migration
-below once in the GHOST Supabase SQL Editor as postgres after approval.
+The operator applied the quota snapshot migration and confirmed the hosted
+dashboard after checkpoint `552307d`. The earlier 106 focused quota tests
+used simulated providers and database responses. The private lookup returns
+the verified owner's counts and aggregate project usage. Preflight checks
+supplement atomic reservations. Refresh consumes no AI requests.
 
-```sh
-pbcopy < supabase/migrations/20261220000200_hosted_quota_snapshot.sql
-```
+During the generated-text attempt, planning used the fourth daily Gemini
+reservation. Usage reached 4/4 for the user and 4/12 for the project despite
+only 1/4 in that session. Execution stopped before text generation.
 
-Expect success without rows. The private stable function is restricted to
-the existing backend via ghost_finalizer. It returns UTC day, the verified
-owner's two totals and the two project totals. No other owner records or
-identifiers are returned. Aggregate changes can still reveal activity in
-a small project. No counter, reservation function or existing grant changes.
-
-After the approved push, sign in with each invited account separately.
-Check Session usage and Hosted daily usage, remaining amounts, and next
-reset at 00:00 UTC (05:30 IST). Refresh daily usage and confirm no change
-to session counters. Compare with the operator's known counters for the
-same UTC day. Do not submit work to test exhaustion. Preflight checks
-current limits before planning and the atomic reservation remains mandatory
-at dispatch. No allowance is inferred when the snapshot is unavailable.
-A missing migration blocks hosted planning. Roll back the dashboard code
-first if needed. Never reset counters to test.
-
-Offline validation passed 106 focused tests with simulated providers and
-database responses. Live SQL and dashboard verification remain pending.
+**Remaining check.** After the normal 00:00 UTC (05:30 IST) reset and
+separate approval, run one general-knowledge assignment prohibiting web
+research. Confirm zero Tavily requests and that any semantically inconclusive
+text displays “Generated — factual accuracy unverified” while the verdict
+stays inconclusive and dependent tasks remain blocked. Offline coverage
+does not establish this hosted result.

@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from ghost.workspace_ui import brand
 from ghost.hosting import hosted
 from ghost.auth import AuthSession, configured
 from ghost.dashboard import DashboardSession
@@ -59,20 +60,24 @@ def require_session() -> DashboardSession:
     _clear_dashboard()
     st.session_state.pop("ghost_auth", None)
     message = auth.message if auth else st.session_state.pop("auth_notice", "")
-    if message:
-        st.info(message)
-    if not configured():
-        st.info(
-            "In development. This preview shows the project scaffold only. "
-            "Task execution, research and external integrations are unavailable."
-        )
-        st.caption("Check the Supabase URL and publishable key in local settings.")
+    with st.container(key="login"):
+        brand()
+        if message:
+            st.info(message)
+        if not configured():
+            st.title("GHOST — Autonomous Digital Employee")
+            st.subheader("From a high-level objective to verified work.")
+            st.info(
+                "In development. This preview shows the project scaffold only. "
+                "Task execution, research and external integrations are unavailable."
+            )
+            st.caption("Check the Supabase URL and publishable key in local settings.")
+            st.stop()
+        with st.form("account", clear_on_submit=True):
+            st.subheader("Access your workspace")
+            st.text_input("Email", key="auth_email", max_chars=254)
+            st.text_input("Password", type="password", key="auth_password", max_chars=1024)
+            st.form_submit_button("Sign in", type="primary", width="stretch", on_click=_authenticate, args=(False,))
+            if not hosted():
+                st.form_submit_button("Create account", width="stretch", on_click=_authenticate, args=(True,))
         st.stop()
-    with st.form("account", clear_on_submit=True):
-        st.subheader("Access your workspace")
-        st.text_input("Email", key="auth_email", max_chars=254)
-        st.text_input("Password", type="password", key="auth_password", max_chars=1024)
-        st.form_submit_button("Sign in", on_click=_authenticate, args=(False,))
-        if not hosted():
-            st.form_submit_button("Create account", on_click=_authenticate, args=(True,))
-    st.stop()

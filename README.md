@@ -1,6 +1,11 @@
-# GHOST — Autonomous Digital Employee
+# GHOST v1.1 Premium UI/UX Edition
 
-From a high-level objective to verified work.
+GHOST is an autonomous digital employee. This release brings a redesigned
+assignment composer, employee profiles, execution views, private downloads
+and quota meters into one dark workspace.
+
+Manual desktop visual review passed. Mobile and hosted visual acceptance
+remain pending.
 
 [Invite-only deployment guide](docs/DEPLOYMENT.md) · Use `cloud.py` for Community Cloud and `app.py` locally.
 
@@ -25,8 +30,8 @@ when Gemini configuration is present. **Run assignment** may use provider
 quota. **Run local engine check** remains offline.
 The dashboard shows the validated plan, completed-task count, verification
 outcomes and cited findings when available. Verified Excel, Word and PDF files can be downloaded
-from the current assignment. Full-page research,
-other integrations, persistence and deployment remain planned.
+from the current assignment. Saved private copies are available through
+owner-scoped assignment history.
 
 Day 1, Phase 4, Step 1B is complete. The standalone Tavily client returned
 five results from one live basic search. All 314 offline tests passed.
@@ -354,11 +359,13 @@ one observation. Planning and research extraction can use an optional configured
 
 ## Planned features and roadmap
 
-- **P0 remaining** — Deepen source verification,
-  and deploy with authentication
-  and quotas after explicit approval.
-- **P1** — Add persistent memory, task history,
-  human approval, Google Sheets, Gmail and scheduled runs.
+- **Phase 8 closed — deployed MVP.** [GHOST v1.0](https://ghost-ai-employee.streamlit.app)
+  runs on Streamlit Community Cloud with invite-only access, persistent
+  history, private downloads and account-specific quota controls.
+- **Deferred acceptance.** The Gemini daily user limit prevented hosted
+  generated-text display verification. See the [Phase 8 record](docs/DEPLOYMENT.md#phase-8--deployed-mvp).
+- **Local integrations.** Approval-gated Google Sheets and Gmail remain
+  local only. Scheduled runs and deeper source verification remain planned.
 - **P2** — Explore MCP, Playwright, multi-agent collaboration, advanced
   retrieval and further enterprise integrations.
 
@@ -366,8 +373,7 @@ one observation. Planning and research extraction can use an optional configured
 
 Python 3.12 is the target runtime. Streamlit passes objectives to a
 LangGraph workflow. Pydantic validates structured Gemini plans.
-Research uses Tavily. Excel uses openpyxl. Word and PDF generation use python-docx and ReportLab. Supabase will store user-scoped history. GitHub Actions will
-run checks and schedules, with Streamlit Community Cloud hosting the UI.
+Research uses Tavily. Excel uses openpyxl. Word and PDF generation use python-docx and ReportLab. Supabase stores user-scoped history and private artifacts. Streamlit Community Cloud hosts the UI.
 
 See the [architecture documentation](docs/ARCHITECTURE.md) for boundaries and
 failure handling.

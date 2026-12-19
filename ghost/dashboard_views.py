@@ -16,6 +16,7 @@ from ghost.core.models import (
 )
 from ghost.core.workflow import WorkflowResult
 from ghost.dashboard import DashboardSession
+from ghost.workspace_ui import usage_meter
 from ghost.integrations.google_approval import Preview
 from ghost.hosting import hosted
 from ghost.memory.storage import MIME_TYPES, PRIVATE_MAX_BYTES
@@ -142,7 +143,7 @@ def render_execution(result: WorkflowResult) -> None:
         role = EMPLOYEES.get(task.employee_id or state.employee_id)
         deps = ", ".join(f"T{numbers[dep]}" for dep in task.dependencies) or "None"
         with st.container(border=True):
-            st.markdown(f"**T{numbers[task.id]} · {STATUS[task.status]}**")
+            st.markdown(f":violet[:material/account_tree:] **T{numbers[task.id]} · {STATUS[task.status]}**")
             st.text(_text(task.description))
             st.text(f"{role.name if role else 'Unassigned'}  ·  {task.capability}  ·  Depends on: {deps}")
             check = proof.status.value.replace("_", " ") if proof else "not run"
@@ -150,7 +151,7 @@ def render_execution(result: WorkflowResult) -> None:
             if task.status == TaskStatus.FAILED and task.capability in {"excel", "word", "pdf"}:
                 st.caption("Document task failed. Check source data, file limits and output permissions.")
             if check in {"failed", "inconclusive"}:
-                st.caption("Verification could not confirm this output. Review the inputs and evidence.")
+                st.warning("Verification could confirm this output. Review the inputs and evidence.")
             if proof and proof.reason:
                 st.text(REASONS.get(proof.reason, proof.reason.replace("_", " ")))
             for event in state.execution_events:
@@ -185,7 +186,7 @@ def render_downloads(session: DashboardSession) -> None:
     result = session.assignment
     if not result or not result.state or not result.state.artifacts:
         return
-    st.subheader("Deliverables")
+    st.subheader("Deliverables", anchor="deliverables")
     for item in result.state.artifacts:
         fetch = partial(session.download, result.execution_id, item.id)
         try:
@@ -194,6 +195,7 @@ def render_downloads(session: DashboardSession) -> None:
             st.warning("A deliverable is unavailable or could not be verified.")
             continue
         with st.container(border=True):
+            st.markdown(":violet[:material/description:] **Verified file**")
             st.text(item.filename)
             st.caption(f"{item.file_type.upper()} · {item.size_bytes:,} bytes · Verification passed")
             if hosted():
@@ -244,25 +246,28 @@ PROVIDER_MESSAGES = {
 
 
 def render_usage(session: DashboardSession) -> None:
-    st.subheader("Session usage")
+    st.subheader("Session usage", anchor="usage")
     st.caption("Local request budgets across assignments. Provider-wide quotas are unknown.")
     if session.limit_notice:
         st.warning(session.limit_notice)
-    for name, budget, status in session.providers:
-        used, left = budget.used, budget.remaining
-        st.text(f"{name} · {used} of {used + left} requests used · {left} remaining")
-        if not left:
-            st.caption("Session request budget exhausted. Further calls to this provider are blocked.")
-        if status == "limit" and (session.limit_notice or not left):
-            continue
-        if not status:
-            st.caption("No provider outcome recorded.")
-        elif status in {"network", "temporary", "service", "timeout", "transport"} or (
-            status.startswith("temporary_http_") and status not in PROVIDER_MESSAGES
-        ):
-            st.caption("Temporary service or network failure. Check connectivity and try later.")
-        else:
-            st.caption(PROVIDER_MESSAGES.get(status, "Request failed. Check provider configuration."))
+    cards = st.columns(2)
+    for index, (name, budget, status) in enumerate(session.providers):
+        with cards[index % 2].container(gap=None):
+            used, left = budget.used, budget.remaining
+            st.text(f"{name} · {used} of {used + left} requests used · {left} remaining")
+            usage_meter(used, used + left)
+            if not left:
+                st.caption("Session request budget exhausted. Further calls to this provider are blocked.")
+            if status == "limit" and (session.limit_notice or not left):
+                continue
+            if not status:
+                st.caption("No provider outcome recorded.")
+            elif status in {"network", "temporary", "service", "timeout", "transport"} or (
+                status.startswith("temporary_http_") and status not in PROVIDER_MESSAGES
+            ):
+                st.caption("Temporary service or network failure. Check connectivity and try later.")
+            else:
+                st.caption(PROVIDER_MESSAGES.get(status, "Request failed. Check provider configuration."))
     for number, attempt in enumerate(session.gemini_attempts, 1):
         reason = ""
         if attempt.fallback_reason:
@@ -285,10 +290,13 @@ def render_usage(session: DashboardSession) -> None:
         else:
             st.caption(f"Reservations across sessions · next reset {snapshot.reset} "
                        "00:00 UTC (05:30 IST). Refresh to include other sessions.")
-            for provider in ("gemini", "tavily"):
+            for card, provider in zip(st.columns(2), ("gemini", "tavily")):
                 user, cap, project, total = snapshot.counts(provider)
-                st.text(f"{provider.title()} · You: {user}/{cap} used · {cap-user} remaining"
-                        f" · Project: {project}/{total} used · {total-project} remaining")
+                with card.container(gap=None):
+                    st.text(f"{provider.title()} · You: {user}/{cap} used · {cap-user} remaining"
+                            f" · Project: {project}/{total} used · {total-project} remaining")
+                    usage_meter(user, cap)
+                    usage_meter(project, total, project=True)
     if session.submitted:
         st.text(f"Assignment execution time · {session.duration:.3f} s excluding approval waits")
 

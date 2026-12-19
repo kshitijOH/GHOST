@@ -15,6 +15,8 @@ _private_file = st.components.v2.component("ghost_private_file", js="""
 export default function({data, parentElement}) {
     const button = document.createElement("button");
     button.textContent = "Save verified " + data.filename;
+    button.style.cssText = "font:inherit;color:white;background:#6347bd;border:1px solid #967df2;" +
+        "border-radius:9px;padding:10px 16px;cursor:pointer;max-width:100%;overflow-wrap:anywhere";
     button.onclick = () => {
         const bytes = Uint8Array.from(atob(data.body), c => c.charCodeAt(0));
         const link = document.createElement("a");
@@ -34,17 +36,20 @@ def private_download(filename: str, kind: str, content: bytes, key: str) -> None
 
 
 def render_history(session: DashboardSession) -> None:
-    with st.expander("Assignment history"):
+    with st.container(key="history"):
+        title, actions = st.columns([3, 1], vertical_alignment="center")
+        title.subheader("Assignment history", anchor="history")
         st.caption(f"Latest {LIMIT} assignments, newest first. Times in UTC. Refresh for new results.")
-        st.button("Load history" if session.history is None else "Refresh history",
+        actions.button("Load history" if session.history is None else "Refresh history",
                   key="load_history", on_click=session.refresh_history)
         if session.history_error:
             st.warning("History unavailable. Check your connection and try loading again.")
             return
         if session.history is None:
+            st.caption(":material/history: Load recent activity to review outcomes, checks and saved files.")
             return
         if not session.history:
-            st.info("No assignments saved yet.")
+            st.info("No assignments saved yet. Run an assignment above, then refresh history.")
             return
 
         items = {str(item.assignment.execution_id): item for item in session.history}
@@ -56,6 +61,10 @@ def render_history(session: DashboardSession) -> None:
             return (f"{job.created_at:%Y-%m-%d %H:%M} · {EMPLOYEES[job.employee_id].name}"
                     f" · {status} · {key[:8]}")
 
+        latest = session.history[0]
+        recent = latest.outcome.status.title() if latest.outcome else "No recorded outcome"
+        st.markdown(f"**Latest** · {EMPLOYEES[latest.assignment.employee_id].name} · "
+                    f"{latest.assignment.created_at:%d %b, %H:%M} UTC · {recent}")
         selected = st.selectbox("Saved assignment", list(items), format_func=label)
         if selected not in items:
             return
