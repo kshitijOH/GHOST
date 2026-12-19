@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import Field, StrictBool, StrictInt, ValidationError
 
-from ghost.agents.employees import bind_plan, employee
+from ghost.agents.employees import bind_plan, employee, research_prohibited
 from ghost.core.llm_client import GeminiClient
 from ghost.core.models import (
     ArgumentName, ExecutionPlan, OutputRef, Record, Scalar, Task, TaskStatus,
@@ -194,6 +194,8 @@ class TaskPlanner:
             if len({item.name for item in entries}) != len(entries):
                 raise ValueError("Duplicate capability name.")
             allowed = {c.name: c for c in entries if c.availability == "implemented"}
+            if research_prohibited(objective.text):
+                allowed.pop("web_research", None)
             profile = employee(employee_id) if employee_id is not None else None
             if profile:
                 allowed = {k: v for k, v in allowed.items() if k in profile.allowed_tools}

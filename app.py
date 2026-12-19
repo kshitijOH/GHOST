@@ -2,7 +2,7 @@
 
 import streamlit as st
 
-from ghost.agents.employees import EMPLOYEES, select_employee
+from ghost.agents.employees import EMPLOYEES, research_prohibited, select_employee
 from ghost.history_views import render_history
 from ghost.google_views import render_gmail, render_google, render_sheets
 from ghost.auth_views import logout, require_session
@@ -77,6 +77,8 @@ else:
         st.markdown(f"**{profile.name}**")
         st.write(profile.instructions)
         tools = session.registry.catalogue(employee_id=profile.id)
+        if research_prohibited(text):
+            tools = [tool for tool in tools if tool.name != "web_research"]
         st.caption("Available capabilities")
         for tool in tools:
             st.write(f"• {tool.description}")

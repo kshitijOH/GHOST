@@ -167,6 +167,15 @@ def render_execution(result: WorkflowResult) -> None:
                     and proof.invocation_id == outcome.invocation.id
                     and outcome.result.output_ref in proof.evidence_refs):
                 _output(outcome.output)
+            elif (outcome and isinstance(outcome.output, TextResult) and proof
+                  and check == "inconclusive" and proof.reason == "semantic_review"
+                  and task.capability == outcome.invocation.tool == "gemini_text"
+                  and outcome.invocation.execution_id == state.execution_id
+                  and outcome.invocation.task_id == task.id and outcome.result.success
+                  and proof.invocation_id == outcome.invocation.id == outcome.result.invocation_id
+                  and outcome.result.output_ref in proof.evidence_refs):
+                st.warning("Generated — factual accuracy unverified")
+                st.text(_text(outcome.output.text))
             elif outcome and isinstance(outcome.output, ResearchReport):
                 st.text(f"Evidence: {outcome.output.status} · unverified")
 

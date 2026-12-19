@@ -70,11 +70,29 @@ _SIGNALS = {
 }
 
 
+_NO_RESEARCH = re.compile(
+    r"\b(?:no|without|avoid|never|do\s+not|don['’]t|must\s+not|cannot|can't|not\s+to)"
+    r"\s+(?:(?:use|using|perform|performing|conduct|conducting|do|doing|access|accessing|"
+    r"consult|consulting|rely\s+on|make\s+use\s+of)\s+)?"
+    r"(?:(?:any|the|external|live|online|internet|web|real-time)\s+)*"
+    r"(?:research(?:ing)?|search(?:es|ing)?|brows(?:e|ing)|web|internet|"
+    r"external\s+sources?|online\s+sources?|web_research|tavily)\b"
+    r"|\b(?:web\s+research|internet\s+access|web\s+search(?:es)?|browsing|research)"
+    r"\s+(?:is\s+|are\s+)?(?:prohibited|forbidden|not\s+allowed)\b",
+    re.I,
+)
+
+
+def research_prohibited(objective: str) -> bool:
+    return bool(_NO_RESEARCH.search(objective))
+
+
 def select_employee(objective: str, requested: str = "auto") -> EmployeeProfile:
     if requested != "auto":
         return employee(requested)
     matches = [key for key, pattern in _SIGNALS.items()
-               if re.search(rf"\b(?:{pattern})\b", objective, re.I)]
+               if re.search(rf"\b(?:{pattern})\b", objective, re.I)
+               and not (key == "research_analyst" and research_prohibited(objective))]
     return employee(matches[0] if len(matches) == 1 else "executive_assistant")
 
 

@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
-from ghost.agents.employees import bind_plan, select_employee
+from ghost.agents.employees import bind_plan, research_prohibited, select_employee
 
 from ghost.core.models import (
     ApprovalDecision,
@@ -73,6 +73,9 @@ class AgentState(Record):
 
     @model_validator(mode="after")
     def check_links(self) -> Self:
+        if (self.plan and any(t.capability == "web_research" for t in self.plan.tasks)
+                and research_prohibited(self.objective.text)):
+            raise ValueError("This objective prohibits web research.")
         if any(item.employee_id != self.employee_id
                for item in (*self.logs, *self.execution_events)):
             raise ValueError("Execution employee mismatch.")

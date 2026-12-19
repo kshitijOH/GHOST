@@ -389,3 +389,34 @@ def test_plan_observer_cannot_mutate_or_replay_execution():
         "Calculate", plan=calculator_plan(), on_plan=broken_observer)
     assert result.status == "completed" and len(result.state.tool_invocations) == 2
     assert result.state.plan.tasks[0].arguments["left"] == 12500
+
+
+def test_unverified_text_visible_but_dependency_stays_blocked(monkeypatch, tmp_path):
+    import json
+    from google.genai import types
+
+    app, generate, search = with_planner(monkeypatch, tmp_path)
+    tasks = [dict(id=i, description="Explain plants", capability="gemini_text",
+                  arguments=[dict(name="prompt", value="Explain plants")],
+                  dependencies=[] if i == 1 else [1], expected_output="Explanation",
+                  completion_criteria="Clear explanation", requires_approval=False)
+             for i in (1, 2)]
+    answer = "Green plants use light energy."
+    generate.side_effect = [
+        types.GenerateContentResponse(candidates=[
+            dict(content=dict(parts=[dict(text=value)]), finish_reason="STOP")
+        ]) for value in (json.dumps({"status": "ready", "tasks": tasks}), answer)
+    ]
+    app.text_area[0].input("Explain plants. Do not use web research.").run()
+    app.button(key="run_assignment").click().run()
+    result = app.session_state["ghost_session"].assignment
+    assert not app.exception and result.state.employee_id == "executive_assistant"
+    first, second = result.state.plan.tasks
+    assert result.status == "inconclusive" and not result.summary.verified
+    assert result.summary.inconclusive == result.summary.executed == (first.id,)
+    assert second.id in result.summary.blocked and not result.state.recovery_counts
+    assert "Verification: inconclusive" in visible(app) and answer in visible(app)
+    assert any(w.value == "Generated — factual accuracy unverified" for w in app.warning)
+    app.run()
+    assert generate.call_count == 2
+    search.assert_not_called()

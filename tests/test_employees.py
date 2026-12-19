@@ -153,3 +153,40 @@ def test_employee_budget_exhaustion():
         "Calculate", employee_id="auto")
     assert result.error == "api_budget" and result.state.employee_id == DATA
     planner.create_plan.assert_not_called()
+
+
+@pytest.mark.parametrize("objective, expected", [
+    ("Explain plants. Do not use web research.", EXEC),
+    ("Explain plants without conducting any online research.", EXEC),
+    ("Calculate the sum. No web searches.", DATA),
+    ("Write a report. Don't browse the internet.", DOCS),
+    ("Explain plants. Research is prohibited.", EXEC),
+    ("Research plants without using social media.", RESEARCH),
+    ("Research plants. Do not include a table.", RESEARCH),
+])
+def test_negated_research_routing(objective, expected):
+    assert select_employee(objective).id == expected
+
+
+def test_research_prohibition_applies_to_planning_repair_and_supplied_plans():
+    from ghost.core.models import Task
+
+    objective = "Explain plants. Do not use web research."
+    client, search = Mock(), Mock()
+    client.is_configured.return_value = search.is_configured.return_value = True
+    registry = build_registry(client, search=search)
+    client.generate_json.return_value = proposal("web_research")
+    workflow = GhostWorkflow(registry, planner=TaskPlanner(client),
+                             policy=ExecutionPolicy(max_api_requests=3))
+    result = workflow.run(objective, employee_id="auto")
+    assert result.error == "invalid_plan" and client.generate_json.call_count == 2
+    for call in client.generate_json.call_args_list:
+        assert "web_research" not in call.args[1] + json.dumps(call.args[2])
+    assert workflow.run(objective, employee_id=RESEARCH).error == "unsupported_objective"
+    assert client.generate_json.call_count == 2
+    plan = ExecutionPlan(tasks=(Task(description="Search", capability="web_research",
+                                     arguments={"query": "plants"}, requires_approval=False),))
+    assert workflow.run(objective, plan=plan, employee_id=EXEC).error == "invalid_plan"
+    with pytest.raises(ValidationError, match="prohibits web research"):
+        TaskExecutor(registry).execute(initialize_state(objective), plan)
+    search.search.assert_not_called()
