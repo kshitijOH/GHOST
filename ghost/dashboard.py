@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from os import environ
 from threading import RLock
 from time import monotonic
@@ -12,7 +13,7 @@ from ghost.auth import AuthSession
 
 from ghost.core.budget import LimitReached, RequestBudget
 from ghost.hosting import hosted
-from ghost.memory.quota import reserve
+from ghost.memory.quota import DailyLimitReached, DailyUsage, daily_usage, reserve
 from ghost.core.executor import ExecutionPolicy
 from ghost.core.llm_client import GeminiClient, ProviderAttempt
 from ghost.core.models import (
@@ -54,6 +55,8 @@ class DashboardSession:
         self.history_error = False
         self._writer = writer
         self._claim: Claim | None = None
+        self._daily: DailyUsage | None = None
+        self.limit_notice = ""
         self._auth = auth
         self._actor = auth.verify()
         if self._actor is None:
@@ -96,12 +99,35 @@ class DashboardSession:
         self.result: WorkflowResult | None = None
         self._bind_request(request_refs)
 
+    def daily_snapshot(self, *, refresh: bool = False) -> DailyUsage | None:
+        if not hosted() or not self._actor or not self._auth.active_for(self._actor):
+            self._daily = None
+            return None
+        if refresh or not self._daily or self._daily.day != datetime.now(UTC).date():
+            self._daily = daily_usage(self._actor)
+        return self._daily
+
     def _reserve(self, provider: str) -> None:
         claim = self._claim
         if (not claim or claim.owner != self._actor or claim.execution != self.submission_id
                 or not self._auth.active_for(claim.owner)):
+            self.limit_notice = "Reservation blocked. Check your sign-in and assignment."
             raise LimitReached("No authenticated execution.")
-        reserve(claim, provider)
+        self._daily = None
+        try:
+            reserve(claim, provider)
+        except DailyLimitReached:
+            snapshot = self.daily_snapshot(refresh=True)
+            scope = snapshot.exhausted(provider) if snapshot else None
+            label = f"{scope} " if scope else ""
+            self.limit_notice = f"{provider.title()} daily {label}quota exhausted."
+            raise
+        except LimitReached:
+            self.limit_notice = (
+                f"{provider.title()} reservation failed. Database confirmation unavailable. "
+                "The provider request was blocked."
+            )
+            raise
 
     def _bind_request(self, refs: tuple[str, ...] = ()) -> None:
         """A browser nonce identifies a request. Only verified auth determines its owner."""
@@ -158,6 +184,8 @@ class DashboardSession:
             self.google.clear()
             self._reviews = None
             self.review_notice = ""
+            self._daily = None
+            self.limit_notice = ""
             self._actor = self.history = None
             self.history_error = False
             self._claim = self._writer = self.recorded_id = None
@@ -194,7 +222,7 @@ class DashboardSession:
         with self._lock:
             if request_id == self.submission_id and self.can_reset and self._authorised():
                 self._claim = self.recorded_id = self._reviews = None
-                self.review_notice = ""
+                self.review_notice = self.limit_notice = ""
                 self.saved.clear()
                 self.save_attempts.clear()
                 self._bind_request()
@@ -258,9 +286,25 @@ class DashboardSession:
                                 or not self.registry.lookup(google_task.capability).available):
                 self.issue = "Check Google connection and action limits."
                 return
-            if not google_task and not self._gemini.remaining:
-                self.issue = "The session request limit has been reached."
-                return
+            if not google_task:
+                # Every generated plan needs Gemini. Only research-only employees
+                # necessarily need Tavily. Never infer other tools from keywords.
+                required = ["gemini"]
+                if profile.allowed_tools == {"web_research"}:
+                    required.append("tavily")
+                snapshot = self.daily_snapshot(refresh=True) if hosted() else None
+                if hosted() and snapshot is None:
+                    self.issue = "Daily allowance unavailable. Planning was not started."
+                    return
+                for provider in required:
+                    scope = snapshot.exhausted(provider) if snapshot else None
+                    if scope:
+                        self.issue = f"{provider.title()} daily {scope} quota exhausted. Planning was not started."
+                        return
+                    budget = self._gemini if provider == "gemini" else self._tavily
+                    if not budget.remaining:
+                        self.issue = f"{provider.title()} session request limit reached."
+                        return
             self.issue = None
             self.submitted = True
             if not self._auth.claim_assignment(self._actor, request_id, profile.id):

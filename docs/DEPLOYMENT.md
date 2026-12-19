@@ -177,3 +177,37 @@ including in-memory rejection of tokenless requests. Hosted acceptance
 requires the approved code update and the final `[auth]` section above.
 After the hosted reboot, confirm the invite-only sign-in page loads without
 a startup warning. If blocked, inspect only the sanitised startup labels.
+
+## Phase 8 — Daily usage visibility
+
+The operator confirmed hosted Gemini usage of 4/4 for the user and 4/12
+for the project. The session counter showed only 1/4. The fourth daily
+reservation was for planning. Generated-text display still awaits a live
+check after reset. Authentication, history, private retrieval, user isolation
+and corrected routing passed operator checks.
+
+Before publishing the dashboard change, apply only the additive migration
+below once in the GHOST Supabase SQL Editor as postgres after approval.
+
+```sh
+pbcopy < supabase/migrations/20261220000200_hosted_quota_snapshot.sql
+```
+
+Expect success without rows. The private stable function is restricted to
+the existing backend via ghost_finalizer. It returns UTC day, the verified
+owner's two totals and the two project totals. No other owner records or
+identifiers are returned. Aggregate changes can still reveal activity in
+a small project. No counter, reservation function or existing grant changes.
+
+After the approved push, sign in with each invited account separately.
+Check Session usage and Hosted daily usage, remaining amounts, and next
+reset at 00:00 UTC (05:30 IST). Refresh daily usage and confirm no change
+to session counters. Compare with the operator's known counters for the
+same UTC day. Do not submit work to test exhaustion. Preflight checks
+current limits before planning and the atomic reservation remains mandatory
+at dispatch. No allowance is inferred when the snapshot is unavailable.
+A missing migration blocks hosted planning. Roll back the dashboard code
+first if needed. Never reset counters to test.
+
+Offline validation passed 106 focused tests with simulated providers and
+database responses. Live SQL and dashboard verification remain pending.

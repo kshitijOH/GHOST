@@ -2,6 +2,7 @@
 
 import ssl
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
@@ -27,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def cloud(monkeypatch, tmp_path):
+    monkeypatch.setattr("ghost.dashboard.daily_usage", lambda owner:
+                        quota.DailyUsage(datetime.now(UTC).date(), 0, 0, 0, 0))
     service = OfflineAuth(monkeypatch)
     owner = uuid4()
     original = service.handle
@@ -304,3 +307,101 @@ def test_community_cloud_effective_security(cloud, monkeypatch, caplog, case):
         assert not server_util.is_url_from_allowed_origins("https://untrusted.invalid")
     else:
         assert app.error and not app.button and "GHOST startup blocked" in caplog.text
+
+
+@pytest.mark.parametrize("counts,role,reason", [
+    ((4, 4, 0, 0), "executive_assistant", "Gemini daily user"),
+    ((1, 12, 0, 0), "auto", "Gemini daily project"),
+    ((0, 0, 2, 2), "research_analyst", "Tavily daily user"),
+    ((0, 0, 1, 6), "research_analyst", "Tavily daily project"),
+    (None, "auto", "Daily allowance unavailable"),
+])
+def test_daily_preflight_before_claim(cloud, monkeypatch, counts, role, reason):
+    today = datetime.now(UTC).date()
+    read = Mock(return_value=quota.DailyUsage(today, *counts) if counts else None)
+    monkeypatch.setattr("ghost.dashboard.daily_usage", read)
+    session = DashboardSession(cloud[0].login())
+    session._workflow.run = Mock()
+    session.submit(session.submission_id, "Explain plants", role)
+    read.assert_called_once_with(cloud[1])
+    assert reason in session.issue and not session.submitted and not cloud[0].claims
+    session._workflow.run.assert_not_called()
+    assert not session._gemini.used and not session._tavily.used
+
+
+def test_daily_dashboard_snapshot_and_refresh(cloud, monkeypatch, tmp_path):
+    today = datetime.now(UTC).date()
+    read = Mock(side_effect=[quota.DailyUsage(today, 4, 4, 0, 0),
+                             quota.DailyUsage(today, 4, 6, 0, 1)])
+    monkeypatch.setattr("ghost.dashboard.daily_usage", read)
+    app, gemini, tavily = configured_preview(monkeypatch, tmp_path)
+    assert any("Gemini · 0 of 4" in t.value for t in app.text)
+    assert any("You: 4/4 used · 0 remaining · Project: 4/12 used · 8 remaining" in t.value
+               for t in app.text)
+    assert any(f"{today + timedelta(days=1)} 00:00 UTC (05:30 IST)" in t.value for t in app.caption)
+    app.run()
+    app.button(key="refresh_daily_usage").click().run()
+    assert not app.exception and any("Project: 6/12" in t.value for t in app.text)
+    assert read.call_count == 2 and all(c.args == (cloud[1],) for c in read.call_args_list)
+    assert str(cloud[1]) not in str(app.text)
+    session = app.session_state["ghost_session"]
+    app.button(key="logout").click().run()
+    assert session.daily_snapshot() is None and not app.get("download_button")
+    gemini.assert_not_called()
+    tavily.assert_not_called()
+
+
+@pytest.mark.parametrize("daily,scope", [(True, "daily user"), (False, "reservation failed")])
+def test_transport_denial_reason(cloud, monkeypatch, daily, scope):
+    session = DashboardSession(cloud[0].login())
+    session._claim = Claim(cloud[1], session.submission_id, "data_analyst")
+    monkeypatch.setattr("ghost.dashboard.daily_usage", lambda owner:
+                        quota.DailyUsage(datetime.now(UTC).date(), 4, 4, 0, 0))
+    error = quota.DailyLimitReached if daily else LimitReached
+    monkeypatch.setattr("ghost.dashboard.reserve", Mock(side_effect=error("private marker")))
+    with pytest.raises(LimitReached):
+        session._gemini.charge()
+    assert scope in session.limit_notice and "private marker" not in session.limit_notice
+    assert not session._gemini.used
+
+
+def test_readonly_snapshot_sql_and_owner(cloud, monkeypatch):
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchall.return_value = [(datetime.now(UTC).date(), 1, 4, 0, 0)]
+    monkeypatch.setattr(quota, "connect_writer", MagicMock(return_value=conn))
+    conn.__enter__.return_value = conn
+    assert quota.daily_usage(cloud[1]).counts("gemini") == (1, 4, 4, 12)
+    assert cur.execute.call_args_list[0].args == ("SET TRANSACTION READ ONLY",)
+    assert cur.execute.call_args.args[1] == (cloud[1],)
+    cur.fetchall.return_value = [(datetime.now(UTC).date(), 2, 1, 0, 0)]
+    assert quota.daily_usage(cloud[1]) is None
+    sql = (ROOT / "supabase/migrations/20261220000200_hosted_quota_snapshot.sql").read_text()
+    assert "session_user = 'ghost_history_backend'" in sql
+    assert "u.bucket in (subject_id::text, 'project')" in sql
+    assert "set search_path = pg_catalog, pg_temp" in sql
+    assert sql.count("grant ") == 1 and "to ghost_finalizer;" in sql
+    assert "reserve_provider_request" not in sql
+
+
+def test_quota_exception_is_distinct_from_invalid_context(cloud, monkeypatch):
+    from types import SimpleNamespace
+
+    class Rejection(psycopg.errors.RaiseException):
+        @property
+        def diag(self):
+            return SimpleNamespace(message_primary=self.args[0])
+
+    conn = MagicMock()
+    conn.autocommit = False
+    conn.__enter__.return_value = conn
+    monkeypatch.setattr(backend, "_check", lambda connection: None)
+    monkeypatch.setattr(backend, "_open", lambda: conn)
+    claim = Claim(cloud[1], uuid4(), "data_analyst")
+    for message, error in [("Quota exhausted", quota.DailyLimitReached),
+                           ("Invalid quota context", LimitReached)]:
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = [
+            None, None, Rejection(message)]
+        with pytest.raises(LimitReached) as exc:
+            quota.reserve(claim, "gemini")
+        assert type(exc.value) is error and message not in str(exc.value)

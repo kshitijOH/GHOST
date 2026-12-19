@@ -45,7 +45,8 @@ REASONS = {
     "policy": "Skipped because the execution policy stopped further work.",
     "semantic_review": "Available checks could not establish completion.",
     "task_failed": "A task failed. See the task checks below.",
-    "api_budget": "The request budget was exhausted.",
+    "api_budget": "Provider request blocked. See usage and limits below.",
+    "limit": "Execution stopped at a limit. See usage and limits below.",
     "iteration_limit": "The workflow reached its iteration limit.",
     "task_limit": "The plan exceeded the task limit.",
     "inconclusive": "The evidence was inconclusive.",
@@ -231,7 +232,7 @@ PROVIDER_MESSAGES = {
     "temporary_http_429": "Rate limit reached. Wait before submitting more work.",
     "rate_limit": "Rate limit reached. Wait before submitting more work.",
     "quota": "Provider quota exhausted. Check the free-tier reset time.",
-    "limit": "Local limit reached. Check remaining requests and execution time.",
+    "limit": "Execution limit reached. Check request, step and time limits.",
     "authentication": "Authentication failed. Check local credentials.",
     "missing_key": "Missing configuration. Check local credentials.",
     "forbidden": "Access denied. Check provider permissions.",
@@ -245,14 +246,15 @@ PROVIDER_MESSAGES = {
 def render_usage(session: DashboardSession) -> None:
     st.subheader("Session usage")
     st.caption("Local request budgets across assignments. Provider-wide quotas are unknown.")
-    if hosted():
-        st.caption("Additional daily limits apply across sessions. Requests stop if quota "
-                   "is exhausted or cannot be confirmed.")
+    if session.limit_notice:
+        st.warning(session.limit_notice)
     for name, budget, status in session.providers:
         used, left = budget.used, budget.remaining
         st.text(f"{name} · {used} of {used + left} requests used · {left} remaining")
         if not left:
             st.caption("Session request budget exhausted. Further calls to this provider are blocked.")
+        if status == "limit" and (session.limit_notice or not left):
+            continue
         if not status:
             st.caption("No provider outcome recorded.")
         elif status in {"network", "temporary", "service", "timeout", "transport"} or (
@@ -274,6 +276,19 @@ def render_usage(session: DashboardSession) -> None:
         f"{label} {tokens.get(label, 'unavailable')}" for label in ("Input", "Output", "Total")
     ))
     st.caption("Only reported token counts are included. Usage may be incomplete.")
+    if hosted():
+        st.subheader("Hosted daily usage")
+        refresh = st.button("Refresh daily usage", key="refresh_daily_usage")
+        snapshot = session.daily_snapshot(refresh=refresh)
+        if snapshot is None:
+            st.warning("Daily usage unavailable. No remaining allowance can be confirmed.")
+        else:
+            st.caption(f"Reservations across sessions · next reset {snapshot.reset} "
+                       "00:00 UTC (05:30 IST). Refresh to include other sessions.")
+            for provider in ("gemini", "tavily"):
+                user, cap, project, total = snapshot.counts(provider)
+                st.text(f"{provider.title()} · You: {user}/{cap} used · {cap-user} remaining"
+                        f" · Project: {project}/{total} used · {total-project} remaining")
     if session.submitted:
         st.text(f"Assignment execution time · {session.duration:.3f} s excluding approval waits")
 
