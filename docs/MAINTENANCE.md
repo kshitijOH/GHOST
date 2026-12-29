@@ -1,6 +1,8 @@
 # GHOST v1.2 availability monitoring
 
-**Prepared locally. Activation and hosted validation require owner approval.**
+**The original workflow is published. The gateway correction awaits publication
+and live verification.** The owner already applied the database migration
+and configured the repository settings. Do not reapply the migration.
 This is a readiness monitor. It does not sign in, submit assignments, generate
 traffic to imitate users, wake sleeping apps or restore paused projects.
 
@@ -16,7 +18,14 @@ traffic to imitate users, wake sleeping apps or restore paused projects.
   The installed Streamlit 1.68.0 runtime returns HTTP 200, text/plain and
   exactly `ok` when ready for browser connections. Even a ready runtime can
   display a startup error from cloud.py. This is not an end-to-end app check.
-- Both checks reject redirects. A bounded HTML response with both
+- Neither check follows redirects. Supabase rejects every redirect. Only a
+  Streamlit HTTP 303 with a single Location matching
+  `https://share.streamlit.io/-/auth/app?redirect_uri=` followed by the
+  exact health URL above (after one percent decoding) is recognised.
+  Extra parameters, duplicate headers, alternate hosts and paths fail.
+  The gateway receives no request, cookies or credentials. Its response
+  does not establish whether GHOST is awake, asleep or requires sign-in.
+- A bounded HTTP 200 HTML response with both
   “this app has gone to sleep” and “wake it” is a sleep indication.
   Unknown HTML, unexpected formats and oversized bodies cannot pass.
   Community Cloud can change the page or intercept the endpoint. Confirm
@@ -97,8 +106,9 @@ select public.ghost_health_check() as expected_one;
    Secret values are not available to checkout. The monitor does not load .env.
 6. After separate publication approval, merge the reviewed files onto
    default branch main. In **Actions → GHOST availability → Run workflow**,
-   select main and run once. Expect a ready line for each service and a
-   green job. Confirm the next scheduled run separately. A skipped job
+   select main and run once after approval. Inspect both probe lines and the
+   job summary. A green check alone cannot confirm runtime readiness.
+   Confirm the next scheduled run separately. A skipped job
    is not a pass. No PR trigger is configured.
 7. In GitHub personal **Settings → Notifications → Actions**, enable email
    or web notifications for workflow runs and select failures only if desired.
@@ -113,12 +123,24 @@ The job limit is three minutes. Each service has a ten-second socket
 timeout, an 8 KiB body limit plus one overflow byte, and at most one
 retry after five seconds for connection errors, timeouts or 502/503/504.
 The socket timeout is per blocking operation. The job deadline bounds
-the whole run. Exit 0 means both passed. Exit 1 means at least one failed.
-Only service, attempt number, fixed category or HTTP status and elapsed
-milliseconds are printed. Never enable verbose request tracing.
+the whole run. Logs and the GitHub Actions job summary distinguish:
+
+| Supabase | Streamlit | Verdict | Exit |
+| --- | --- | --- | --- |
+| ready | ready | Fully verified (both probes only) | 0 |
+| ready | authentication_gateway_unconfirmed | Partially verified, explicit Actions warning | 0 |
+| ready | sleeping, any other redirect or any other failure | Failed | 1 |
+| any failure | any status, including gateway | Failed | 1 |
+
+A gateway warning alone will not trigger failure-only notifications.
+Check the hosted app manually if runtime confirmation is needed. A gateway
+can mask an outage. No redirect is followed to obtain stronger evidence.
+Logs use only fixed categories, service names, attempts, status codes, timings
+and verdicts. Never enable verbose request tracing.
 
 | Result | Owner action |
 | --- | --- |
+| authentication_gateway_unconfirmed | Review the warning and open the hosted app manually. Check Supabase separately if the job failed. |
 | invalid_configuration, access_denied | Check repository values, project and RPC permissions. Do not substitute a privileged key. |
 | http_404 | Check project status, migration, Data API schema cache and endpoint. |
 | sleeping, redirect_rejected, readiness_unconfirmed, incomplete_unconfirmed, oversized_unconfirmed | Inspect the deployed app in a browser. Use the platform's manual wake control if appropriate. Do not follow redirects with credentials. |

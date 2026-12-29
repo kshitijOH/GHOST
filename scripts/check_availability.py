@@ -6,6 +6,7 @@ import re
 import ssl
 import time
 from collections.abc import Callable
+from urllib.parse import unquote
 
 TIMEOUT = 10
 BODY_LIMIT = 8192
@@ -13,6 +14,21 @@ ATTEMPTS = 2
 RETRY_DELAY = 5
 TRANSIENT = {"timeout", "connection", "http_502", "http_503", "http_504"}
 APP_HOST = "ghost-ai-employee.streamlit.app"
+HEALTH_PATH = "/_stcore/health"
+GATEWAY = "authentication_gateway_unconfirmed"
+GATEWAY_PREFIX = "https://share.streamlit.io/-/auth/app?redirect_uri="
+
+
+def _is_gateway(response: http.client.HTTPResponse) -> bool:
+    """Match one literal gateway route and one exact, once-decoded target."""
+    locations = response.headers.get_all("Location", [])
+    if len(locations) != 1:
+        return False
+    location = locations[0]
+    if not location.isascii() or not location.startswith(GATEWAY_PREFIX):
+        return False
+    target = location[len(GATEWAY_PREFIX):]
+    return unquote(target) == f"https://{APP_HOST}{HEALTH_PATH}"
 
 
 def _request(host: str, path: str, key: str | None = None) -> str:
@@ -31,6 +47,9 @@ def _request(host: str, path: str, key: str | None = None) -> str:
         with connection.getresponse() as response:
             status = response.status
             if 300 <= status < 400:
+                if (not database and host == APP_HOST and path == HEALTH_PATH
+                        and status == 303 and _is_gateway(response)):
+                    return GATEWAY
                 return "redirect_rejected"
             if status in (401, 403):
                 return "access_denied"
@@ -68,10 +87,10 @@ def streamlit() -> str:
     url = os.getenv("STREAMLIT_APP_URL", "")
     if url not in (f"https://{APP_HOST}", f"https://{APP_HOST}/"):
         return "invalid_configuration"
-    return _request(APP_HOST, "/_stcore/health")
+    return _request(APP_HOST, HEALTH_PATH)
 
 
-def check(name: str, probe: Callable[[], str]) -> bool:
+def check(name: str, probe: Callable[[], str]) -> str:
     for attempt in range(1, ATTEMPTS + 1):
         started = time.monotonic()
         try:
@@ -90,15 +109,37 @@ def check(name: str, probe: Callable[[], str]) -> bool:
         elapsed = int((time.monotonic() - started) * 1000)
         print(f"{name} attempt={attempt} status={result} elapsed_ms={elapsed}", flush=True)
         if result not in TRANSIENT or attempt == ATTEMPTS:
-            return result == "ready"
+            return result
         time.sleep(RETRY_DELAY)
-    return False
+    return "internal_failure"
 
 
 def main() -> int:
-    database_ready = check("Supabase", supabase)
-    runtime_ready = check("Streamlit", streamlit)
-    return 0 if database_ready and runtime_ready else 1
+    database = check("Supabase", supabase)
+    runtime = check("Streamlit", streamlit)
+    if runtime == GATEWAY:
+        print("::warning::Streamlit authentication gateway detected. "
+              "Runtime readiness is unconfirmed. Check the hosted app manually.")
+
+    if database == "ready" and runtime == "ready":
+        verdict = "Fully verified"
+    elif database == "ready" and runtime == GATEWAY:
+        verdict = "Partially verified"
+    else:
+        verdict = "Failed"
+    print(f"Availability: {verdict}")
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as report:
+                report.write(f"## GHOST availability — {verdict}\n\n"
+                             f"- Supabase: `{database}`\n- Streamlit: `{runtime}`\n\n")
+                if runtime == GATEWAY:
+                    report.write("**Warning:** Streamlit runtime readiness is unconfirmed. "
+                                 "Check the hosted app manually.\n")
+        except OSError:
+            print("::warning::Could not write the availability summary.")
+    return 1 if verdict == "Failed" else 0
 
 
 if __name__ == "__main__":

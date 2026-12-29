@@ -1,6 +1,7 @@
 """Offline transport doubles and static checks. Nothing here contacts a service."""
 
 import http.client
+from email.message import Message
 import re
 import ssl
 from pathlib import Path
@@ -26,6 +27,7 @@ def reply(body=b"1", mime="application/json", status=200):
 
 @pytest.fixture
 def offline(monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setenv("SUPABASE_URL", f"https://{HOST}/")
     monkeypatch.setenv("SUPABASE_KEY", KEY)
     monkeypatch.setenv("STREAMLIT_APP_URL", f"https://{APP}")
@@ -107,7 +109,7 @@ def test_no_redirect_or_unsafe_retry(offline, status, reason, capsys):
     response = reply(b"private", "text/html", status)
     response.getheader.return_value = "https://invalid.example/redirect"
     conn.getresponse.return_value = response
-    assert not monitor.check("Supabase", monitor.supabase)
+    assert monitor.check("Supabase", monitor.supabase) == reason
     assert client.call_count == conn.request.call_count == 1
     response.read.assert_not_called()
     delay.assert_not_called()
@@ -138,7 +140,7 @@ def test_one_transient_retry(offline, failure):
     _, conn, delay = offline
     first = reply(status=failure) if isinstance(failure, int) else failure
     conn.getresponse.side_effect = [first, reply()]
-    assert monitor.check("Supabase", monitor.supabase)
+    assert monitor.check("Supabase", monitor.supabase) == "ready"
     assert conn.request.call_count == conn.close.call_count == 2
     delay.assert_called_once_with(5)
 
@@ -202,3 +204,99 @@ def test_truncated_success_is_not_ready(offline):
     response.length = 4
     offline[1].getresponse.return_value = response
     assert monitor.streamlit() == "incomplete_unconfirmed"
+
+
+GATE = "https://share.streamlit.io/-/auth/app?redirect_uri="
+TARGET = f"https://{APP}/_stcore/health"
+ENCODED = f"https%3A%2F%2F{APP}%2F_stcore%2Fhealth"
+
+
+def redirect(*locations, status=303):
+    response = reply(b"private-body", "text/html", status)
+    response.headers = Message()
+    for location in locations:
+        response.headers["Location"] = location
+    return response
+
+
+@pytest.mark.parametrize("target", [TARGET, ENCODED])
+@pytest.mark.parametrize("db_ready", [True, False])
+def test_gateway_warning_and_no_follow(offline, monkeypatch, tmp_path, capsys, target, db_ready):
+    client, conn, delay = offline
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    gateway = redirect(GATE + target)
+    conn.getresponse.side_effect = [reply(status=200 if db_ready else 403), gateway]
+    assert monitor.main() == (0 if db_ready else 1)
+    assert [c.args for c in client.call_args_list] == [(HOST,), (APP,)]
+    assert conn.request.call_count == 2
+    assert conn.request.call_args_list[1].kwargs["headers"] == {
+        "Accept": "text/plain", "Cache-Control": "no-cache"
+    }
+    delay.assert_not_called()
+    gateway.read.assert_not_called()
+    log = capsys.readouterr().out
+    assert "::warning::" in log and "Streamlit attempt=1 status=ready" not in log
+    for text in (log, summary.read_text()):
+        assert ("Partially verified" if db_ready else "Failed") in text
+        assert "authentication_gateway_unconfirmed" in text
+        assert "readiness is unconfirmed" in text
+        assert all(secret not in text for secret in (KEY, APP, HOST, GATE, "private-body"))
+
+
+@pytest.mark.parametrize("locations", [
+    (), (GATE + TARGET, GATE + TARGET), (GATE,), (GATE + TARGET + "#",),
+    (GATE.replace("https:", "http:") + TARGET,),
+    (GATE.replace(".io/", ".io.invalid/") + TARGET,),
+    (GATE.replace(".io/", ".io@bad.example/") + TARGET,),
+    (GATE.replace(".io/", ".io:443/") + TARGET,),
+    (GATE.replace("/app?", "/app/?") + TARGET,),
+    (GATE.replace("redirect_uri", "next") + TARGET,),
+    (GATE + TARGET.replace(APP, "other.streamlit.app"),),
+    (GATE + TARGET.replace("https:", "http:"),),
+    (GATE + TARGET.replace(APP, APP + "@bad.example"),),
+    (GATE + ENCODED + "%3Fextra%3D1",), (GATE + ENCODED.replace("%", "%25"),),
+    (GATE + TARGET + "&redirect_uri=" + TARGET,), (GATE + TARGET + "&",),
+    (GATE + TARGET + "%0d%0a",), (GATE + TARGET + "%zz",),
+    (GATE + TARGET + "/",), (GATE + TARGET + "&secret=private-marker",),
+])
+def test_malformed_gateway_fails_closed(offline, capsys, locations):
+    client, conn, delay = offline
+    conn.getresponse.side_effect = [reply(), redirect(*locations)]
+    assert monitor.main() == 1
+    log = capsys.readouterr().out
+    assert "redirect_rejected" in log and "private-marker" not in log
+    assert "::warning::" not in log and client.call_count == 2
+    delay.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_other_redirect_status_rejected(offline, status):
+    offline[1].getresponse.return_value = redirect(GATE + TARGET, status=status)
+    assert monitor.streamlit() == "redirect_rejected"
+
+
+def test_database_never_accepts_gateway(offline):
+    offline[1].getresponse.side_effect = [redirect(GATE + TARGET), reply(b"ok", "text/plain")]
+    assert monitor.main() == 1
+    assert offline[0].call_count == 2
+
+
+@pytest.mark.parametrize("status,body,mime,expected", [
+    (200, b"ok", "text/plain", "ready"),
+    (200, b"This app has gone to sleep. Wake it up", "text/html", "sleeping"),
+    (200, b"Sign in", "text/html", "readiness_unconfirmed"),
+    (503, b"unavailable", "text/plain", "http_503"),
+])
+def test_summary_and_exit(offline, tmp_path, monkeypatch, capsys, status, body, mime, expected):
+    summary = tmp_path / "summary"
+    summary.write_text("Earlier report\n")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    offline[1].getresponse.side_effect = [reply(), reply(body, mime, status), reply(body, mime, status)]
+    assert monitor.main() == (0 if expected == "ready" else 1)
+    report = summary.read_text()
+    assert report.startswith("Earlier report\n")
+    assert f"Streamlit: `{expected}`" in report
+    for text in (report, capsys.readouterr().out):
+        assert ("Fully verified" if expected == "ready" else "Failed") in text
+        assert "Partially verified" not in text
