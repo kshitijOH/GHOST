@@ -4,6 +4,8 @@ Use a public sign-in page with a private, allowlisted workspace. The Cloud
 entry point is **cloud.py**. Keep **app.py** for local development. No Google
 OAuth client, offline token, Gmail or Sheets action is needed in the cloud.
 
+See [availability monitoring](MAINTENANCE.md) for the separate, approval-gated readiness workflow, permission checks and recovery steps.
+
 ## Release gates
 
 1. [Natural expiry](PHASE6.md#natural-session-expiry--pass) passed live on

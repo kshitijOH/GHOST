@@ -13,6 +13,8 @@ GHOST can propose a plan and sequentially run validated tasks through
 registered tools. It verifies calculator results, checks explicit output
 requirements and limits recovery to safe, bounded actions.
 
+[GHOST v1.2 availability monitoring](docs/MAINTENANCE.md) is prepared for owner review. Hosted activation is pending.
+
 ## Problem and objectives
 
 Preparing a research brief can involve searching several sources, checking
